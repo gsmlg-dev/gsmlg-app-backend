@@ -7,8 +7,6 @@ defmodule GsmlgAppAdminWeb.Api.V1.ModelsController do
 
   use GsmlgAppAdminWeb, :controller
 
-  require Logger
-
   alias GsmlgAppAdmin.AI.BackplaneError
   alias GsmlgAppAdmin.AI.Gateway
   alias GsmlgAppAdminWeb.Api.V1.RequestHelpers
@@ -26,13 +24,6 @@ defmodule GsmlgAppAdminWeb.Api.V1.ModelsController do
           conn
           |> put_status(RequestHelpers.backplane_error_status(error))
           |> json(RequestHelpers.backplane_error_body(:openai, error))
-
-        {:error, reason} ->
-          Logger.error("Models list error: #{inspect(reason)}")
-
-          conn
-          |> put_status(500)
-          |> json(%{error: %{message: "An internal error occurred.", type: "server_error"}})
       end
     else
       conn

@@ -13,6 +13,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.ChatCompletionsController do
   alias GsmlgAppAdmin.AI.BackplaneError
   alias GsmlgAppAdmin.AI.Gateway
   alias GsmlgAppAdminWeb.Api.V1.RequestHelpers
+  alias GsmlgAppAdminWeb.Api.V1.StreamResponse
   alias GsmlgAppAdminWeb.Plugs.ApiKeyAuth
 
   def create(conn, params) do
@@ -26,7 +27,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.ChatCompletionsController do
           |> json(%{error: %{message: message, type: "invalid_request_error"}})
 
         {:ok, _model} ->
-          normalized = normalize_openai_request(params)
+          normalized = RequestHelpers.chat_request(params, :openai)
 
           cond do
             normalized.messages == [] ->
@@ -59,7 +60,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.ChatCompletionsController do
   defp non_stream_response(conn, api_key, request) do
     case Gateway.chat(api_key, request, request_ip: RequestHelpers.client_ip(conn)) do
       {:ok, response} ->
-        json(conn, format_openai_response(response, request.model))
+        json(conn, response.raw_body)
 
       {:error, %BackplaneError{} = error} ->
         conn
@@ -95,205 +96,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.ChatCompletionsController do
         |> json(%{error: %{message: "An internal error occurred.", type: "server_error"}})
 
       {:ok, :backplane} ->
-        do_stream_response(conn, api_key, request)
+        StreamResponse.relay(conn, api_key, request, :chat_completions)
     end
   end
-
-  defp do_stream_response(conn, api_key, request) do
-    conn =
-      conn
-      |> put_resp_content_type("text/event-stream")
-      |> put_resp_header("cache-control", "no-cache")
-      |> put_resp_header("connection", "keep-alive")
-      |> send_chunked(200)
-
-    id = "chatcmpl-#{generate_id()}"
-    created = System.system_time(:second)
-
-    parent = self()
-
-    callback = fn
-      {:content, content} ->
-        chunk = %{
-          id: id,
-          object: "chat.completion.chunk",
-          created: created,
-          model: request.model,
-          choices: [
-            %{
-              index: 0,
-              delta: %{content: content},
-              finish_reason: nil
-            }
-          ]
-        }
-
-        send(parent, {:sse_chunk, chunk})
-
-      {:thinking, content} ->
-        chunk = %{
-          id: id,
-          object: "chat.completion.chunk",
-          created: created,
-          model: request.model,
-          choices: [
-            %{
-              index: 0,
-              delta: %{reasoning_content: content},
-              finish_reason: nil
-            }
-          ]
-        }
-
-        send(parent, {:sse_chunk, chunk})
-    end
-
-    opts = [stream_callback: callback, request_ip: RequestHelpers.client_ip(conn)]
-
-    task =
-      Task.async(fn ->
-        Gateway.chat(api_key, request, opts)
-      end)
-
-    stream_loop(conn, task, id, created, request.model)
-  end
-
-  # Dialyzer warns about Task.ref() being opaque — this is a known limitation
-  @dialyzer {:nowarn_function, stream_loop: 5}
-  defp stream_loop(conn, %Task{ref: ref} = task, id, created, model) do
-    receive do
-      {:sse_chunk, chunk} ->
-        case Plug.Conn.chunk(conn, "data: #{Jason.encode!(chunk)}\n\n") do
-          {:ok, conn} -> stream_loop(conn, task, id, created, model)
-          {:error, _} -> shutdown_task(task, conn)
-        end
-
-      {^ref, _result} ->
-        Process.demonitor(ref, [:flush])
-        send_finish_chunk(conn, id, created, model)
-
-      {:DOWN, ^ref, :process, _pid, _reason} ->
-        send_finish_chunk(conn, id, created, model)
-    after
-      120_000 ->
-        shutdown_task(task, conn)
-    end
-  end
-
-  defp send_finish_chunk(conn, id, created, model) do
-    finish_chunk = %{
-      id: id,
-      object: "chat.completion.chunk",
-      created: created,
-      model: model,
-      choices: [
-        %{
-          index: 0,
-          delta: %{},
-          finish_reason: "stop"
-        }
-      ]
-    }
-
-    case Plug.Conn.chunk(conn, "data: #{Jason.encode!(finish_chunk)}\n\n") do
-      {:ok, conn} ->
-        Plug.Conn.chunk(conn, "data: [DONE]\n\n")
-        conn
-
-      {:error, _} ->
-        conn
-    end
-  end
-
-  defp shutdown_task(task, conn) do
-    Task.shutdown(task, :brutal_kill)
-    conn
-  end
-
-  defp normalize_openai_request(params) do
-    messages = params["messages"] || []
-
-    {system, reversed_messages} =
-      Enum.reduce(messages, {nil, []}, fn msg, {sys, msgs} ->
-        case msg["role"] do
-          "system" ->
-            content = msg["content"] || ""
-            combined = if sys, do: sys <> "\n" <> content, else: content
-            {combined, msgs}
-
-          _ ->
-            normalized = %{
-              role: RequestHelpers.safe_role(msg["role"]),
-              content: msg["content"] || ""
-            }
-
-            # Preserve tool-related fields for multi-turn tool use
-            normalized =
-              normalized
-              |> maybe_put_field(:tool_call_id, msg["tool_call_id"])
-              |> maybe_put_field(:tool_calls, msg["tool_calls"])
-              |> maybe_put_field(:name, msg["name"])
-
-            {sys, [normalized | msgs]}
-        end
-      end)
-
-    user_messages = Enum.reverse(reversed_messages)
-
-    request = %{
-      model: params["model"],
-      system: system,
-      messages: user_messages,
-      stream: params["stream"] == true,
-      params: %{
-        temperature: RequestHelpers.clamp_float(params["temperature"], 0.0, 2.0),
-        max_tokens: RequestHelpers.clamp_int(params["max_tokens"], 1, 100_000),
-        top_p: RequestHelpers.clamp_float(params["top_p"], 0.0, 1.0)
-      }
-    }
-
-    # Pass through client-provided tools (capped for safety)
-    request =
-      case RequestHelpers.validate_tools(params["tools"]) do
-        nil -> request
-        tools -> Map.put(request, :tools, tools)
-      end
-
-    case params["tool_choice"] do
-      nil -> request
-      choice -> Map.put(request, :tool_choice, choice)
-    end
-  end
-
-  defp format_openai_response(response, model) do
-    tool_calls = response[:tool_calls] || []
-
-    message =
-      %{role: "assistant", content: response.content}
-      |> then(fn msg ->
-        if tool_calls != [], do: Map.put(msg, :tool_calls, tool_calls), else: msg
-      end)
-
-    finish_reason = if tool_calls != [], do: "tool_calls", else: "stop"
-
-    %{
-      id: "chatcmpl-#{generate_id()}",
-      object: "chat.completion",
-      created: System.system_time(:second),
-      model: model,
-      choices: [
-        %{
-          index: 0,
-          message: message,
-          finish_reason: finish_reason
-        }
-      ],
-      usage: response[:usage] || %{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0}
-    }
-  end
-
-  defp maybe_put_field(map, _key, nil), do: map
-  defp maybe_put_field(map, key, value), do: Map.put(map, key, value)
-
-  defp generate_id, do: RequestHelpers.generate_id()
 end

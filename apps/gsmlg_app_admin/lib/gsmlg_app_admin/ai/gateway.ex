@@ -34,36 +34,38 @@ defmodule GsmlgAppAdmin.AI.Gateway do
       call_opts = client_call_opts(request, opts, scope)
       request_ip = Keyword.get(opts, :request_ip)
 
-      if request[:stream] do
-        stream_callback = Keyword.get(opts, :stream_callback)
-        result = Client.stream_with_callback(request, stream_callback, call_opts)
+      endpoint = if scope == :ocr, do: :ocr, else: :chat
 
-        case result do
-          {:ok, :streaming_complete} ->
-            log_usage(api_key, request, :chat, :success, request_ip: request_ip)
-            {:ok, :streaming_complete}
+      case complete(request, call_opts, opts) do
+        {:ok, result, usage} ->
+          log_usage(api_key, request, endpoint, :success,
+            tokens: usage[:total_tokens],
+            prompt_tokens: usage[:prompt_tokens],
+            completion_tokens: usage[:completion_tokens],
+            request_ip: request_ip
+          )
 
-          {:error, reason} ->
-            log_usage(api_key, request, :chat, :error, request_ip: request_ip)
-            {:error, reason}
-        end
-      else
-        case Client.chat_completion(request, call_opts) do
-          {:ok, response} ->
-            log_usage(api_key, request, :chat, :success,
-              tokens: get_in(response, [:usage, :total_tokens]) || 0,
-              prompt_tokens: get_in(response, [:usage, :prompt_tokens]) || 0,
-              completion_tokens: get_in(response, [:usage, :completion_tokens]) || 0,
-              request_ip: request_ip
-            )
+          {:ok, result}
 
-            {:ok, response}
-
-          {:error, reason} ->
-            log_usage(api_key, request, :chat, :error, request_ip: request_ip)
-            {:error, reason}
-        end
+        {:error, reason} ->
+          status = if match?(%{status: 429}, reason), do: :rate_limited, else: :error
+          log_usage(api_key, request, endpoint, status, request_ip: request_ip)
+          {:error, reason}
       end
+    end
+  end
+
+  defp complete(%{stream: true} = request, call_opts, opts) do
+    relay = Keyword.fetch!(opts, :stream_callback)
+
+    with {:ok, usage} <- Client.stream_events(request, relay, call_opts) do
+      {:ok, :streaming_complete, usage}
+    end
+  end
+
+  defp complete(request, call_opts, _opts) do
+    with {:ok, response} <- Client.chat_completion(request, call_opts) do
+      {:ok, response, response.usage}
     end
   end
 
@@ -117,13 +119,7 @@ defmodule GsmlgAppAdmin.AI.Gateway do
   defp run_backplane_agent(api_key, agent, messages, model, opts) do
     caller_system = Keyword.get(opts, :caller_system)
 
-    agent_system =
-      case {agent[:system_prompt], caller_system} do
-        {nil, nil} -> nil
-        {nil, cs} -> cs
-        {as, nil} -> as
-        {as, cs} -> "#{as}\n\n#{cs}"
-      end
+    agent_system = merge_system(Map.get(agent, :system_prompt), caller_system)
 
     request = %{
       model: model,
@@ -139,10 +135,12 @@ defmodule GsmlgAppAdmin.AI.Gateway do
 
     case Client.chat_completion(request, call_opts) do
       {:ok, response} ->
-        total_tokens = get_in(response, [:usage, :total_tokens]) || 0
+        total_tokens = get_in(response, [:usage, :total_tokens])
 
         log_usage(api_key, request, :agent, :success,
           tokens: total_tokens,
+          prompt_tokens: response.usage[:prompt_tokens],
+          completion_tokens: response.usage[:completion_tokens],
           agent_id: agent.id,
           request_ip: request_ip
         )
@@ -175,22 +173,20 @@ defmodule GsmlgAppAdmin.AI.Gateway do
       client_opts = Keyword.get(opts, :client_opts, [])
       request_ip = Keyword.get(opts, :request_ip)
 
-      cond do
-        is_nil(model) or model == "" ->
-          {:error, "Missing required parameter 'model'. Specify an image generation model."}
+      if model in [nil, ""] do
+        {:error, "Missing required parameter 'model'. Specify an image generation model."}
+      else
+        with :ok <- validate_model_access(api_key, model) do
+          case Client.image_generation(params, client_opts) do
+            {:ok, response} ->
+              log_usage(api_key, %{model: model}, :image, :success, request_ip: request_ip)
+              {:ok, response}
 
-        true ->
-          with :ok <- validate_model_access(api_key, model) do
-            case Client.image_generation(params, client_opts) do
-              {:ok, response} ->
-                log_usage(api_key, %{model: model}, :image, :success, request_ip: request_ip)
-                {:ok, response}
-
-              {:error, reason} ->
-                log_usage(api_key, %{model: model}, :image, :error, request_ip: request_ip)
-                {:error, reason}
-            end
+            {:error, reason} ->
+              log_usage(api_key, %{model: model}, :image, :error, request_ip: request_ip)
+              {:error, reason}
           end
+        end
       end
     end
   end
@@ -204,29 +200,27 @@ defmodule GsmlgAppAdmin.AI.Gateway do
       client_opts = Keyword.get(opts, :client_opts, [])
       request_ip = Keyword.get(opts, :request_ip)
 
-      cond do
-        is_nil(model) or model == "" ->
-          {:error, "Missing required parameter 'model'. Specify an embedding model."}
+      if model in [nil, ""] do
+        {:error, "Missing required parameter 'model'. Specify an embedding model."}
+      else
+        with :ok <- validate_model_access(api_key, model) do
+          case Client.embeddings(params, client_opts) do
+            {:ok, response} ->
+              usage = response["usage"] || response[:usage] || %{}
 
-        true ->
-          with :ok <- validate_model_access(api_key, model) do
-            case Client.embeddings(params, client_opts) do
-              {:ok, response} ->
-                usage = response["usage"] || response[:usage] || %{}
+              log_usage(api_key, %{model: model}, :embedding, :success,
+                tokens: usage["total_tokens"] || usage[:total_tokens],
+                prompt_tokens: usage["prompt_tokens"] || usage[:prompt_tokens],
+                request_ip: request_ip
+              )
 
-                log_usage(api_key, %{model: model}, :embedding, :success,
-                  tokens: usage["total_tokens"] || usage[:total_tokens] || 0,
-                  prompt_tokens: usage["prompt_tokens"] || usage[:prompt_tokens] || 0,
-                  request_ip: request_ip
-                )
+              {:ok, response}
 
-                {:ok, response}
-
-              {:error, reason} ->
-                log_usage(api_key, %{model: model}, :embedding, :error, request_ip: request_ip)
-                {:error, reason}
-            end
+            {:error, reason} ->
+              log_usage(api_key, %{model: model}, :embedding, :error, request_ip: request_ip)
+              {:error, reason}
           end
+        end
       end
     end
   end
@@ -353,16 +347,16 @@ defmodule GsmlgAppAdmin.AI.Gateway do
         end
       end
 
-    # Prepend admin system to caller's system
-    combined_system =
-      case {admin_system, request[:system]} do
-        {nil, caller} -> caller
-        {admin, nil} -> admin
-        {admin, caller} -> "#{admin}\n\n#{caller}"
-      end
-
-    Map.put(request, :system, combined_system)
+    Map.put(request, :system, merge_system(admin_system, request[:system]))
   end
+
+  defp merge_system(nil, caller), do: caller
+  defp merge_system(admin, nil), do: admin
+
+  defp merge_system(admin, blocks) when is_list(blocks),
+    do: [%{"type" => "text", "text" => admin} | blocks]
+
+  defp merge_system(admin, caller), do: "#{admin}\n\n#{caller}"
 
   defp fetch_templates(api_key, opts) do
     agent_id = Keyword.get(opts, :agent_id)
@@ -494,9 +488,9 @@ defmodule GsmlgAppAdmin.AI.Gateway do
   end
 
   defp log_usage(api_key, request, endpoint_type, status, opts) do
-    tokens = Keyword.get(opts, :tokens, 0)
-    prompt_tokens = Keyword.get(opts, :prompt_tokens, 0)
-    completion_tokens = Keyword.get(opts, :completion_tokens, 0)
+    tokens = Keyword.get(opts, :tokens)
+    prompt_tokens = Keyword.get(opts, :prompt_tokens)
+    completion_tokens = Keyword.get(opts, :completion_tokens)
     agent_id = Keyword.get(opts, :agent_id)
     request_ip = Keyword.get(opts, :request_ip)
 
@@ -522,37 +516,35 @@ defmodule GsmlgAppAdmin.AI.Gateway do
   end
 
   defp do_log_usage(api_key, request, endpoint_type, status, opts) do
-    try do
-      tokens = Keyword.fetch!(opts, :tokens)
-      prompt_tokens = Keyword.fetch!(opts, :prompt_tokens)
-      completion_tokens = Keyword.fetch!(opts, :completion_tokens)
-      agent_id = Keyword.get(opts, :agent_id)
-      request_ip = Keyword.get(opts, :request_ip)
+    tokens = Keyword.fetch!(opts, :tokens)
+    prompt_tokens = Keyword.fetch!(opts, :prompt_tokens)
+    completion_tokens = Keyword.fetch!(opts, :completion_tokens)
+    agent_id = Keyword.get(opts, :agent_id)
+    request_ip = Keyword.get(opts, :request_ip)
 
-      AI.ApiKey.increment_usage(api_key, 1, tokens)
+    AI.ApiKey.increment_usage(api_key, 1, tokens || 0)
 
-      log_attrs = %{
-        endpoint_type: endpoint_type,
-        model: request[:model] || to_string(request.model),
-        prompt_tokens: prompt_tokens,
-        completion_tokens: completion_tokens,
-        total_tokens: tokens,
-        status: status,
-        api_key_id: api_key.id
-      }
+    log_attrs = %{
+      endpoint_type: endpoint_type,
+      model: request[:model] || to_string(request.model),
+      prompt_tokens: prompt_tokens,
+      completion_tokens: completion_tokens,
+      total_tokens: tokens,
+      status: status,
+      api_key_id: api_key.id
+    }
 
-      log_attrs =
-        if request_ip, do: Map.put(log_attrs, :request_ip, request_ip), else: log_attrs
+    log_attrs =
+      if request_ip, do: Map.put(log_attrs, :request_ip, request_ip), else: log_attrs
 
-      log_attrs =
-        if agent_id, do: Map.put(log_attrs, :agent_id, agent_id), else: log_attrs
+    log_attrs =
+      if agent_id, do: Map.put(log_attrs, :agent_id, agent_id), else: log_attrs
 
-      AI.ApiUsageLog.create(log_attrs)
-    rescue
-      e ->
-        Logger.warning(
-          "Failed to log usage for key #{api_key.id} (#{endpoint_type}/#{status}): #{inspect(e)}"
-        )
-    end
+    AI.ApiUsageLog.create(log_attrs)
+  rescue
+    e ->
+      Logger.warning(
+        "Failed to log usage for key #{api_key.id} (#{endpoint_type}/#{status}): #{inspect(e)}"
+      )
   end
 end
