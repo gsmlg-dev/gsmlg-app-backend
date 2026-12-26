@@ -10,6 +10,12 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
 
   alias GsmlgAppAdmin.AI.ApiKey
   alias GsmlgAppAdmin.AI.ApiUsageLog
+  alias GsmlgAppAdminWeb.Api.V1.ChatCompletionsController
+
+  defmodule DisconnectedClient do
+    def send_chunked(payload, 200, _headers), do: {:ok, nil, payload}
+    def chunk(_payload, _frame), do: {:error, :closed}
+  end
 
   setup do
     original_backplane = Application.get_env(:gsmlg_app_admin, :backplane, [])
@@ -1069,6 +1075,32 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
           assert {:ok, [%{status: :error}]} = ApiUsageLog.for_api_key(key.id)
         end
       end
+    end
+
+    test "a disconnected client stops the upstream task without waiting for its frame timeout", %{
+      conn: conn,
+      stub: stub
+    } do
+      {_raw, key} = create_api_key([:chat_completions])
+      observer = self()
+
+      Req.Test.stub(stub, fn upstream ->
+        send(observer, {:upstream, self()})
+        Plug.Conn.send_resp(upstream, 200, "data: {}\n\ndata: [DONE]\n\n")
+      end)
+
+      request = %{
+        "model" => "test",
+        "messages" => [%{"role" => "user", "content" => "hello"}],
+        "stream" => true
+      }
+
+      conn = %{conn | adapter: {DisconnectedClient, nil}}
+      response = conn |> assign(:api_key, key) |> ChatCompletionsController.create(request)
+      assert response.state == :chunked
+      assert_received {:upstream, worker}
+      refute Process.alive?(worker)
+      refute_received {:DOWN, _, :process, ^worker, _}
     end
 
     test "empty stream returns a gateway error before headers", %{conn: conn, stub: stub} do

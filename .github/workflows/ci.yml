@@ -146,9 +146,9 @@ jobs:
       - name: Restore Dialyzer PLT cache
         uses: actions/cache@v4
         with:
-          path: priv/plts
+          path: _build/dev/dialyxir_*.plt*
           key: ${{ runner.os }}-dialyzer-${{ hashFiles('**/mix.lock') }}
           restore-keys: ${{ runner.os }}-dialyzer-
 
       - name: Run Dialyzer
-        run: mix dialyzer --halt-exit-status
+        run: mix dialyzer

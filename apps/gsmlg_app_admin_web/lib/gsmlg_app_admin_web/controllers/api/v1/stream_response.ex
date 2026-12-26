@@ -14,11 +14,15 @@ defmodule GsmlgAppAdminWeb.Api.V1.StreamResponse do
     ip = RequestHelpers.client_ip(conn)
 
     task =
-      Task.Supervisor.async_nolink(GsmlgAppAdmin.TaskSupervisor, fn ->
-        monitor = Process.monitor(parent)
-        forward = fn frame, _decoded -> forward_frame(parent, monitor, frame) end
-        Gateway.chat(key, request, scope: scope, request_ip: ip, stream_callback: forward)
-      end)
+      Task.Supervisor.async_nolink(
+        GsmlgAppAdmin.TaskSupervisor,
+        fn ->
+          monitor = Process.monitor(parent)
+          forward = fn frame, _decoded -> forward_frame(parent, monitor, frame) end
+          Gateway.chat(key, request, scope: scope, request_ip: ip, stream_callback: forward)
+        end,
+        shutdown: :brutal_kill
+      )
 
     await_stream(conn, task)
   end
@@ -48,7 +52,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.StreamResponse do
         finish(conn, {:error, :upstream_exit})
     after
       @timeout ->
-        Task.shutdown(task, :brutal_kill)
+        cancel(task)
         finish(conn, {:error, :timeout})
     end
   end
@@ -69,8 +73,20 @@ defmodule GsmlgAppAdminWeb.Api.V1.StreamResponse do
         await_stream(conn, task)
 
       {:error, _} ->
-        Task.shutdown(task, :brutal_kill)
+        cancel(task)
         conn
+    end
+  end
+
+  defp cancel(%Task{pid: pid, ref: ref}) do
+    Task.Supervisor.terminate_child(GsmlgAppAdmin.TaskSupervisor, pid)
+    Process.demonitor(ref, [:flush])
+
+    # A reply may already have arrived while the request timed out.
+    receive do
+      {^ref, _result} -> :ok
+    after
+      0 -> :ok
     end
   end
 
