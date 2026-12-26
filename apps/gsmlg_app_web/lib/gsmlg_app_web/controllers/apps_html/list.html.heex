@@ -109,7 +109,7 @@
         </div>
 
         <!-- All Apps Panel -->
-        <div class="css-tab-panel" id="panel-all">
+        <div class="css-tab-panel" id="panel-all" data-app-count={app_count}>
           <div class="space-y-5">
             <%= if Enum.empty?(@apps) do %>
               <div class="glass-card rounded-2xl p-12 text-center">

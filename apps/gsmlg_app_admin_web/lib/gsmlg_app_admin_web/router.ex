@@ -16,7 +16,7 @@ defmodule GsmlgAppAdminWeb.Router do
 
   pipeline :api do
     plug(:accepts, ["json"])
-    plug(:load_from_bearer, opt_app: :gsmlg_app_admin)
+    plug(:load_from_bearer, otp_app: :gsmlg_app_admin)
   end
 
   pipeline :require_auth do

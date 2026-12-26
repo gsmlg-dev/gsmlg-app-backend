@@ -1,23 +1,15 @@
 defmodule GsmlgAppWeb.AppsSupportController do
   use GsmlgAppWeb, :app_support_controller
 
-  def support(conn, %{"app_label" => "geoip_lookup"} = _params) do
-    render(conn, :geoip_lookup)
-  end
+  alias GsmlgAppWeb.AppsSupportHTML
 
-  def support(conn, %{"app_label" => "whois_lookup"} = _params) do
-    render(conn, :whois_lookup)
-  end
-
-  def support(conn, %{"app_label" => "simple_mirror"} = _params) do
-    render(conn, :simple_mirror)
-  end
-
-  def support(conn, %{"app_label" => "yellowdog_dns"} = _params) do
-    render(conn, :yellowdog_dns)
-  end
-
-  def support(conn, %{"app_label" => "semaphore_client"} = _params) do
-    render(conn, :semaphore_client)
+  @doc "Renders the app's support page when one is available."
+  @spec support(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def support(conn, %{"app_label" => label}) do
+    if AppsSupportHTML.available?(label) do
+      render(conn, "#{label}.html")
+    else
+      redirect(conn, to: ~p"/support")
+    end
   end
 end

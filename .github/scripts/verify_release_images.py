@@ -264,6 +264,8 @@ def probe(address, check, timeout):
     try:
         if check == "catalog":
             conn.request("GET", "/api/apps", headers={"Accept": "application/json"})
+        elif check == "snapshot":
+            conn.request("GET", "/apps", headers={"Accept": "text/html"})
         else:
             conn.request("GET", "/")
         with conn.getresponse() as response:
@@ -272,6 +274,11 @@ def probe(address, check, timeout):
                 return response.status == 302 and location == "/sign-in"
             if response.status != 200:
                 return False
+            if check == "snapshot":
+                # A missing or corrupt bundled cache still renders a 200 empty state.
+                if response.headers.get_content_type() != "text/html":
+                    return False
+                return re.search(rb'<div\b[^>]*\sdata-app-count="[1-9][0-9]*"', response.read(1 << 20)) is not None
             if check == "catalog":
                 if response.headers.get_content_type() != "application/json":
                     return False
@@ -329,7 +336,8 @@ def smoke_public(docker, reference, platform, *, readiness_timeout=120, poll_int
     with managed_container(docker, name, environment):
         docker.run(arguments)
         address = published_address(docker, name, 4152)
-        wait_for_release(docker, name, [("public", address)], readiness_timeout, poll_interval)
+        checks = [("public", address), ("snapshot", address)]
+        wait_for_release(docker, name, checks, readiness_timeout, poll_interval)
 
 
 def wait_for_postgres(docker, name, poll_interval):
@@ -403,7 +411,8 @@ def smoke_admin(docker, reference, platform, target, *, readiness_timeout=120, p
             address = published_address(docker, database, admin_port)
             checks = [("admin", address), ("catalog", address)]
             if target == "backend":
-                checks.append(("public", published_address(docker, database, 4152)))
+                public = published_address(docker, database, 4152)
+                checks.extend([("public", public), ("snapshot", public)])
             wait_for_release(docker, name, checks, readiness_timeout, poll_interval)
 
 

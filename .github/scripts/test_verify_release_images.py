@@ -431,10 +431,22 @@ class SmokeDocker:
 class SmokeTests(unittest.TestCase):
     def setUp(self):
         self.status = 200
+        self.requests = []
+        self.snapshot = b'<div class="css-tab-panel" id="panel-all" data-app-count="12"></div>'
+        self.content_type = "text/html; charset=utf-8"
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                owner.requests.append(self.path)
+                if self.path == "/apps" and self.headers["Accept"] == "text/html":
+                    self.send_response(200)
+                    self.send_header("Content-Type", owner.content_type)
+                    self.send_header("Content-Length", str(len(owner.snapshot)))
+                    self.end_headers()
+                    with contextlib.suppress(ConnectionError):
+                        self.wfile.write(owner.snapshot)
+                    return
                 self.send_response(owner.status)
                 if owner.status == 302:
                     self.send_header("Location", "http://example.invalid/")
@@ -457,11 +469,12 @@ class SmokeTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return verifier.smoke_public(
                 self.docker, REPOSITORY + "@" + digest("public"), "linux/arm64",
-                readiness_timeout=0.04, poll_interval=0.005,
+                readiness_timeout=0.15, poll_interval=0.005,
             )
 
     def test_ready_consumer_is_removed_and_has_only_public_runtime_environment(self):
         self.smoke()
+        self.assertEqual(self.requests, ["/", "/apps"])
         self.assertFalse(self.docker.containers)
         self.assertEqual(len(self.docker.removed), 1)
         args = self.docker.start_arguments
@@ -470,6 +483,24 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(set(environment), {"SECRET_KEY_BASE", "PORT", "PHX_SERVER"})
         self.assertEqual(args[args.index("--platform") + 1], "linux/arm64")
         self.assertIn("127.0.0.1::4152", args)
+
+    def test_public_startup_rejects_empty_snapshot_despite_successful_http(self):
+        self.snapshot = b'<div id="panel-all" data-app-count="0"></div>'
+        with self.assertRaisesRegex(verifier.VerificationError, "snapshot HTTP readiness"):
+            self.smoke()
+        self.assertFalse(self.docker.containers)
+
+    def test_snapshot_requires_html_with_an_explicit_positive_integer_count(self):
+        address = self.docker.address
+        self.content_type = "text/plain"
+        self.assertFalse(verifier.probe(address, "snapshot", 1))
+        self.content_type = "text/html"
+        for marker in ("", "0", "-2", "1.2", "3abc", "{app_count}"):
+            with self.subTest(marker=marker):
+                self.snapshot = f'<div data-app-count="{marker}"></div>'.encode()
+                self.assertFalse(verifier.probe(address, "snapshot", 1))
+        self.snapshot = b'<div id="panel-all">5</div>'
+        self.assertFalse(verifier.probe(address, "snapshot", 1))
 
     def test_public_command_removes_credentials_inherited_from_the_image(self):
         self.smoke()
@@ -563,6 +594,7 @@ class DatabaseSmokeTests(unittest.TestCase):
         self.location = "/sign-in?return_to=%2F"
         self.payload = b'{"data":[{"label":"release_smoke"}]}'
         self.public_status = 200
+        self.snapshot = b'<div data-app-count="1"></div>'
         self.requests = []
         self.docker = DatabaseDocker(self.serve("admin"), self.serve("public"))
 
@@ -579,6 +611,12 @@ class DatabaseSmokeTests(unittest.TestCase):
                 owner.requests.append((endpoint, self.path))
                 if endpoint == "public":
                     self.send_response(owner.public_status)
+                    if self.path == "/apps":
+                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Length", str(len(owner.snapshot)))
+                        self.end_headers()
+                        self.wfile.write(owner.snapshot)
+                        return
                 elif self.path == "/":
                     self.send_response(302)
                     self.send_header("Location", owner.location)
@@ -648,7 +686,15 @@ class DatabaseSmokeTests(unittest.TestCase):
         self.assertIn("/app/bin/gsmlg_app_backend", migration)
         self.assertTrue(any(arg.startswith("SECRET_KEY_BASE=") for arg in app))
         self.assertEqual(app[-1], REPOSITORY + "@" + digest("backend"))
-        self.assertEqual(self.requests, [("admin", "/"), ("admin", "/api/apps"), ("public", "/")])
+        self.assertEqual(self.requests, [
+            ("admin", "/"), ("admin", "/api/apps"), ("public", "/"), ("public", "/apps")
+        ])
+        self.assertFalse(self.docker.containers)
+
+    def test_backend_requires_public_snapshot_even_with_live_admin_catalog(self):
+        self.snapshot = b'<div data-app-count="0"></div>'
+        with self.assertRaisesRegex(verifier.VerificationError, "snapshot HTTP readiness"):
+            self.smoke("backend")
         self.assertFalse(self.docker.containers)
 
     def test_backend_rejects_failed_public_listener(self):

@@ -9,6 +9,9 @@ defmodule GsmlgAppWeb.AppComponents do
 
   use GsmlgAppWeb, :verified_routes
 
+  alias GsmlgAppWeb.AppsPrivacyHTML
+  alias GsmlgAppWeb.AppsSupportHTML
+
   def app_footer(assigns) do
     ~H"""
     <.dm_page_footer class="bg-surface-container-high text-on-surface-variant">
@@ -53,6 +56,8 @@ defmodule GsmlgAppWeb.AppComponents do
   end
 
   def enhanced_app_section(assigns) do
+    assigns = assign_app_links(assigns, assigns.app_label)
+
     ~H"""
     <.dm_card
       id={@id}
@@ -85,10 +90,10 @@ defmodule GsmlgAppWeb.AppComponents do
             <.dm_mdi name="dots-vertical" class="w-4 h-4" />
           </:trigger>
           <:content>
-            <.link navigate={~p"/apps-support/app/#{@app_label}"} class="popover-menu-item">
+            <.link href={@support_path} class="popover-menu-item">
               <.dm_mdi name="headset" class="w-4 h-4" /> {dgettext("navigation", "Support")}
             </.link>
-            <.link navigate={~p"/apps-privacy/app/#{@app_label}"} class="popover-menu-item">
+            <.link :if={@privacy_path} href={@privacy_path} class="popover-menu-item">
               <.dm_mdi name="shield-lock-outline" class="w-4 h-4" /> {dgettext(
                 "navigation",
                 "Privacy"
@@ -126,16 +131,17 @@ defmodule GsmlgAppWeb.AppComponents do
 
           <div class="flex gap-2">
             <.dm_btn variant="outline" size="sm" class="hover:bg-primary hover:text-primary-content">
-              <.link navigate={~p"/apps-support/app/#{@app_label}"} class="flex items-center gap-1">
+              <.link href={@support_path} class="flex items-center gap-1">
                 <.dm_mdi name="headset" class="w-4 h-4" /> {dgettext("navigation", "Support")}
               </.link>
             </.dm_btn>
             <.dm_btn
+              :if={@privacy_path}
               variant="outline"
               size="sm"
               class="hover:bg-secondary hover:text-secondary-content"
             >
-              <.link navigate={~p"/apps-privacy/app/#{@app_label}"} class="flex items-center gap-1">
+              <.link href={@privacy_path} class="flex items-center gap-1">
                 <.dm_mdi name="shield-lock-outline" class="w-4 h-4" /> {dgettext(
                   "navigation",
                   "Privacy"
@@ -158,7 +164,10 @@ defmodule GsmlgAppWeb.AppComponents do
   attr(:id, :string, default: nil)
 
   def cached_app_card(assigns) do
-    assigns = assign_new(assigns, :id, fn -> "app-#{assigns.app.label}" end)
+    assigns =
+      assigns
+      |> assign_new(:id, fn -> "app-#{assigns.app.label}" end)
+      |> assign_app_links(assigns.app.label)
 
     ~H"""
     <div
@@ -204,10 +213,10 @@ defmodule GsmlgAppWeb.AppComponents do
               <.dm_mdi name="dots-vertical" class="w-5 h-5" />
             </:trigger>
             <:content>
-              <.link navigate={~p"/apps-support/app/#{@app.label}"} class="popover-menu-item">
+              <.link href={@support_path} class="popover-menu-item">
                 <.dm_mdi name="headset" class="w-4 h-4" /> {dgettext("navigation", "Support")}
               </.link>
-              <.link navigate={~p"/apps-privacy/app/#{@app.label}"} class="popover-menu-item">
+              <.link :if={@privacy_path} href={@privacy_path} class="popover-menu-item">
                 <.dm_mdi name="shield-lock-outline" class="w-4 h-4" /> {dgettext(
                   "navigation",
                   "Privacy"
@@ -238,14 +247,15 @@ defmodule GsmlgAppWeb.AppComponents do
         </div>
         <div class="flex gap-2">
           <.link
-            navigate={~p"/apps-support/app/#{@app.label}"}
+            href={@support_path}
             class="text-xs text-on-surface-variant hover:text-primary flex items-center gap-1 transition-colors"
           >
             <.dm_mdi name="headset" class="w-3.5 h-3.5" /> {dgettext("navigation", "Support")}
           </.link>
-          <span class="text-on-surface-variant">|</span>
+          <span :if={@privacy_path} class="text-on-surface-variant">|</span>
           <.link
-            navigate={~p"/apps-privacy/app/#{@app.label}"}
+            :if={@privacy_path}
+            href={@privacy_path}
             class="text-xs text-on-surface-variant hover:text-primary flex items-center gap-1 transition-colors"
           >
             <.dm_mdi name="shield-lock-outline" class="w-3.5 h-3.5" /> {dgettext(
@@ -257,6 +267,15 @@ defmodule GsmlgAppWeb.AppComponents do
       </div>
     </div>
     """
+  end
+
+  defp assign_app_links(assigns, label) do
+    support_path =
+      if AppsSupportHTML.available?(label), do: ~p"/apps-support/app/#{label}", else: ~p"/support"
+
+    privacy_path = if AppsPrivacyHTML.available?(label), do: ~p"/apps-privacy/app/#{label}"
+
+    assign(assigns, support_path: support_path, privacy_path: privacy_path)
   end
 
   @doc """

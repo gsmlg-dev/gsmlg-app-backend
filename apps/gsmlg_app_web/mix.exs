@@ -24,7 +24,7 @@ defmodule GsmlgAppWeb.MixProject do
   def application do
     [
       mod: {GsmlgAppWeb.Application, []},
-      extra_applications: [:logger, :runtime_tools]
+      extra_applications: [:logger, :runtime_tools, :crypto]
     ]
   end
 
@@ -51,6 +51,7 @@ defmodule GsmlgAppWeb.MixProject do
       {:gsmlg_app, in_umbrella: true},
       {:gsmlg_whois, "~> 0.2"},
       {:jason, "~> 1.2"},
+      {:req, "~> 0.5"},
       {:gaoxy_http, "~> 0.12"},
       {:websock_adapter, "~> 0.12", hex: :gaoxy_websock_adapter, override: true},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
