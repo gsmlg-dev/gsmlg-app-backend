@@ -12,6 +12,7 @@ defmodule GsmlgAppAdmin.Apps do
   use Ash.Domain
 
   alias GsmlgAppAdmin.Apps.{App, StoreLink}
+  alias GsmlgAppAdmin.Repo
 
   resources do
     resource(App)
@@ -71,7 +72,7 @@ defmodule GsmlgAppAdmin.Apps do
 
     App
     |> Ash.Query.filter(is_active == true)
-    |> Ash.Query.load(store_links: Ash.Query.sort(StoreLink, display_order: :asc))
+    |> Ash.Query.load(:store_links)
     |> Ash.Query.sort(display_order: :asc)
     |> Ash.read()
   end
@@ -149,6 +150,64 @@ defmodule GsmlgAppAdmin.Apps do
     app
     |> Ash.Changeset.for_update(:update, attrs)
     |> Ash.update()
+  end
+
+  @doc """
+  Saves an app and replaces its ordered store links in a single transaction.
+
+  The callback submits the app through its original Ash action, preserving the
+  caller's validation errors. Link errors identify the zero-based input row.
+  """
+  @spec save_with_store_links((-> {:ok, App.t()} | {:ok, App.t(), list()} | {:error, term()}), [
+          map()
+        ]) ::
+          {:ok, App.t()} | {:error, term()}
+  def save_with_store_links(save_app, links) do
+    result =
+      Repo.transact(fn ->
+        with {:ok, app, notifications} <- normalize_save_result(save_app.()),
+             :ok <- clear_store_links(app.id),
+             :ok <- insert_store_links(app.id, links) do
+          {:ok, {app, notifications}}
+        end
+      end)
+
+    with {:ok, {app, notifications}} <- result do
+      Ash.Notifier.notify(notifications)
+      {:ok, app}
+    end
+  end
+
+  defp normalize_save_result({:ok, app}), do: {:ok, app, []}
+  defp normalize_save_result(result), do: result
+
+  defp clear_store_links(app_id) do
+    with {:ok, links} <- StoreLink.for_app(app_id) do
+      Enum.reduce_while(links, :ok, fn link, :ok ->
+        case delete_store_link(link) do
+          :ok -> {:cont, :ok}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  defp insert_store_links(app_id, links) do
+    links
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {link, index}, :ok ->
+      attrs = %{
+        app_id: app_id,
+        store_type: link.store_type,
+        url: link.url,
+        display_order: index
+      }
+
+      case create_store_link(attrs) do
+        {:ok, _link} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:store_link, index, reason}}}
+      end
+    end)
   end
 
   @doc """

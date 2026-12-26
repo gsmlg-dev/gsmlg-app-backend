@@ -26,10 +26,6 @@ config :gsmlg_app_admin_web, GsmlgAppAdminWeb.Endpoint,
   url: [host: "admin.gsmlg.app", port: 443],
   cache_static_manifest: "priv/static/cache_manifest.json"
 
-# Enable dev routes for dashboard and mailbox
-config :gsmlg_app_admin,
-  token_signing_secret: "1gdA/MEjjg9APn1rwyUsdBQ5FVA6iUIeIlUclRMFBT2i1cx3ONPx3DqxWXSDqi1w"
-
 # Configures Swoosh API Client
 config :swoosh, :api_client, GsmlgApp.Finch
 

@@ -78,6 +78,7 @@ defmodule GsmlgAppAdmin.Apps.App do
   relationships do
     has_many :store_links, GsmlgAppAdmin.Apps.StoreLink do
       destination_attribute(:app_id)
+      sort(display_order: :asc)
     end
   end
 
