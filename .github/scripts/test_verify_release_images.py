@@ -33,6 +33,8 @@ class PublishedImages:
         self.manifests = {}
         self.images = {}
         self.pulls = []
+        self.promotions = []
+        self.corrupt_destination = None
         for suffix, release in (
             ("", "gsmlg_app_backend"),
             ("-admin", "gsmlg_app_admin"),
@@ -83,7 +85,22 @@ class PublishedImages:
             reference = arguments[3]
             if reference not in self.manifests:
                 raise verifier.VerificationError("MANIFEST_UNKNOWN: " + reference)
-            return json.dumps(self.manifests[reference])
+            payload = json.dumps(self.manifests[reference])
+            if "--raw" in arguments:
+                if "@sha256:" not in reference:
+                    raise AssertionError("raw manifest read via a mutable tag")
+                return payload
+            value = digest(payload)
+            pinned = reference.rsplit(":", 1)[0] + "@" + value
+            self.manifests[pinned] = json.loads(payload)
+            return f"Name:   {reference}\nDigest:  {value}\nManifests:\n  Digest:  {digest('child')}\n"
+        if arguments[:4] == ["buildx", "imagetools", "create", "--tag"]:
+            destination, source = arguments[4:]
+            self.promotions.append((destination, source))
+            self.manifests[destination] = copy.deepcopy(self.manifests[source])
+            if destination == self.corrupt_destination:
+                self.manifests[destination]["manifests"].pop()
+            return ""
         if arguments[0] == "pull":
             reference = arguments[-1]
             self.pulls.append((arguments[2], reference))
@@ -100,9 +117,10 @@ class ImageVerificationTests(unittest.TestCase):
         self.docker = PublishedImages()
 
     def verify(self, **options):
-        return verifier.verify_images(
+        images, _ = verifier.verify_images(
             self.docker, REPOSITORY, VERSION, SHA, **options
         )
+        return images
 
     def child(self, suffix="-public", architecture="amd64", repository=REPOSITORY):
         return repository + "@" + digest(suffix + architecture)
@@ -132,6 +150,21 @@ class ImageVerificationTests(unittest.TestCase):
             self.verify(target="public")
         self.assertFalse(self.docker.pulls)
 
+    def test_version_only_skips_latest_indexes_but_requires_the_public_version_alias(self):
+        for reference in list(self.docker.manifests):
+            if ":latest" in reference:
+                del self.docker.manifests[reference]
+        images = self.verify(version_only=True, public_repository=ALIAS)
+        self.assertEqual(set(images), {"admin", "backend", "public", "public_alias"})
+        self.docker.manifests[ALIAS + ":" + VERSION]["manifests"].pop()
+        with self.assertRaisesRegex(verifier.VerificationError, "alias"):
+            self.verify(version_only=True, public_repository=ALIAS)
+
+    def test_admin_image_must_not_supply_a_public_secret(self):
+        self.docker.images[self.child("-admin")]["Config"]["Env"] = ["SECRET_KEY_BASE=placeholder"]
+        with self.assertRaisesRegex(verifier.VerificationError, "SECRET_KEY_BASE"):
+            self.verify(target="admin")
+
     def test_public_alias_mismatch_is_rejected(self):
         self.docker.manifests[ALIAS + ":latest"]["manifests"].pop()
         with self.assertRaisesRegex(verifier.VerificationError, "alias"):
@@ -142,6 +175,13 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(set(images), {"public", "public_alias"})
         self.assertEqual(len(self.docker.pulls), 4)
         self.assertEqual(sum(ref.startswith(ALIAS + "@") for _, ref in self.docker.pulls), 2)
+
+    def test_invalid_or_ambiguous_index_digest_cannot_fall_back_to_a_child(self):
+        valid = digest("index")
+        for report in (f"  Digest: {valid}", "Digest: sha256:abc", f"Digest: {valid}\nDigest: {valid}"):
+            with self.subTest(report=report), mock.patch.object(self.docker, "run", return_value=report):
+                with self.assertRaisesRegex(verifier.VerificationError, "index digest"):
+                    self.verify(target="public")
 
     def test_missing_layer_fails_even_when_index_and_child_exist(self):
         del self.docker.images[self.child()]
@@ -223,7 +263,7 @@ class ImageVerificationTests(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(verifier, "Docker", return_value=self.docker), mock.patch.object(
             verifier, "smoke_public"
-        ) as smoke, contextlib.redirect_stdout(output):
+        ) as smoke, contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             status = verifier.main([
                 "--repository", REPOSITORY, "--version", VERSION,
                 "--source-sha", SHA, "--target", "public",
@@ -235,17 +275,123 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(len(started), 4)
         self.assertEqual(len(json.loads(output.getvalue())["started_public_images"]), 4)
 
-    def test_backend_target_pulls_only_backend_and_does_not_start_public(self):
-        with mock.patch.object(verifier, "Docker", return_value=self.docker), mock.patch.object(
-            verifier, "smoke_public"
-        ) as smoke, contextlib.redirect_stdout(io.StringIO()):
+    def test_cli_starts_only_selected_releases_on_both_architectures(self):
+        for target in ("backend", "admin", "all"):
+            with self.subTest(target=target):
+                self.check_targets(target)
+
+    def check_targets(self, target):
+        docker = PublishedImages()
+        output = io.StringIO()
+        with (
+            mock.patch.object(verifier, "Docker", return_value=docker),
+            mock.patch.object(verifier, "smoke_public") as public,
+            mock.patch.object(verifier, "smoke_admin") as admin,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             self.assertEqual(verifier.main([
-                "--repository", REPOSITORY, "--version", VERSION,
-                "--source-sha", SHA, "--target", "backend",
-                "--public-repository", ALIAS,
+                "--repository", REPOSITORY, "--version", VERSION, "--source-sha", SHA,
+                "--target", target, "--public-repository", ALIAS, "--version-only",
             ]), 0)
-        self.assertEqual(len(self.docker.pulls), 2)
-        smoke.assert_not_called()
+        expected = {"backend", "admin"} if target == "all" else {target}
+        self.assertEqual(
+            {(call.args[3], call.args[2]) for call in admin.call_args_list},
+            {(name, platform) for name in expected for platform in verifier.PLATFORMS},
+        )
+        self.assertEqual(admin.call_count, len(expected) * 2)
+        self.assertEqual(public.call_count, 4 if target == "all" else 0)
+        started = json.loads(output.getvalue())["started_images"]
+        self.assertCountEqual([(item["platform"], item["image"]) for item in started], docker.pulls)
+        self.assertFalse(docker.promotions)
+
+
+class LatestPromotionTests(unittest.TestCase):
+    def setUp(self):
+        self.docker = PublishedImages()
+        self.started = []
+        for reference in list(self.docker.manifests):
+            if ":latest" in reference:
+                del self.docker.manifests[reference]
+
+    def startup(self, docker, reference, platform, *args, **kwargs):
+        self.assertFalse(docker.promotions)
+        self.started.append((platform, reference))
+
+    def run_cli(self, *flags, startup=None):
+        output = io.StringIO()
+        with (
+            mock.patch.object(verifier, "Docker", return_value=self.docker),
+            mock.patch.object(verifier, "smoke_public", side_effect=startup or self.startup),
+            mock.patch.object(verifier, "smoke_admin", side_effect=startup or self.startup),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            verifier.main([
+                "--repository", REPOSITORY, "--public-repository", ALIAS,
+                "--version", VERSION, "--source-sha", SHA, "--promote-latest", *flags,
+            ])
+        return json.loads(output.getvalue())
+
+    def test_promotes_only_the_verified_digest_after_every_smoke_including_public_alias(self):
+        result = self.run_cli("--version-only")
+        self.assertEqual(len(self.started), 8)
+        self.assertCountEqual(self.started, self.docker.pulls)
+        self.assertTrue(result["promoted_latest"])
+        expected = []
+        for name, repo, suffix in (
+            ("backend", REPOSITORY, ""), ("admin", REPOSITORY, "-admin"),
+            ("public", REPOSITORY, "-public"), ("public_alias", ALIAS, ""),
+        ):
+            original = self.docker.manifests[f"{repo}:{VERSION}{suffix}"]
+            pinned = digest(json.dumps(original))
+            self.assertEqual(result["verified_indexes"][name]["digest"], pinned)
+            expected.append((f"{repo}:latest{suffix}", f"{repo}@{pinned}"))
+        self.assertCountEqual(self.docker.promotions, expected)
+
+    def test_selected_target_does_not_publish_unchecked_variants(self):
+        self.run_cli("--version-only", "--target", "admin")
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual([dest for dest, _ in self.docker.promotions], [REPOSITORY + ":latest-admin"])
+
+    def test_promotion_requires_explicit_version_only(self):
+        with self.assertRaises(SystemExit) as error:
+            self.run_cli()
+        self.assertEqual(error.exception.code, 2)
+        self.assertFalse(self.docker.pulls)
+        self.assertFalse(self.docker.promotions)
+
+    def test_latest_tags_cannot_be_the_source_of_promotion(self):
+        for tag in ("latest", "latest-admin", "latest-public"):
+            with self.subTest(tag=tag), self.assertRaises(SystemExit):
+                self.run_cli("--version-only", "--version", tag)
+        self.assertFalse(self.docker.pulls)
+        self.assertFalse(self.docker.promotions)
+
+    def test_last_startup_failure_keeps_all_latest_tags_untouched(self):
+        def fail_last(*args, **kwargs):
+            self.startup(*args, **kwargs)
+            if len(self.started) == 8:
+                raise verifier.VerificationError("startup failed")
+
+        with self.assertRaisesRegex(verifier.VerificationError, "startup failed"):
+            self.run_cli("--version-only", startup=fail_last)
+        self.assertFalse(self.docker.promotions)
+
+    def test_moved_version_alias_aborts_before_writing_any_latest_tags(self):
+        def move_alias(*args, **kwargs):
+            self.startup(*args, **kwargs)
+            if len(self.started) == 8:
+                self.docker.manifests[ALIAS + ":" + VERSION]["manifests"].pop()
+
+        with self.assertRaisesRegex(verifier.VerificationError, "version index changed"):
+            self.run_cli("--version-only", startup=move_alias)
+        self.assertFalse(self.docker.promotions)
+
+    def test_registry_returning_a_different_promoted_alias_digest_is_rejected(self):
+        self.docker.corrupt_destination = ALIAS + ":latest"
+        with self.assertRaisesRegex(verifier.VerificationError, "promoted index differs"):
+            self.run_cli("--version-only", "--target", "public")
 
 
 class SmokeDocker:
@@ -293,13 +439,12 @@ class SmokeTests(unittest.TestCase):
                 if owner.status == 302:
                     self.send_header("Location", "http://example.invalid/")
                 self.end_headers()
-                self.wfile.write(b"release readiness")
 
             def log_message(self, *_arguments):
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
         self.thread.start()
         self.docker = SmokeDocker("127.0.0.1:" + str(self.server.server_port))
 
@@ -387,7 +532,188 @@ class SmokeTests(unittest.TestCase):
             self.smoke()
 
 
+class DatabaseDocker(SmokeDocker):
+    """Record the migration and app commands but serve real HTTP on separate ports."""
+
+    def __init__(self, admin, public):
+        super().__init__(admin)
+        self.public = public
+        self.calls = []
+        self.db_state = "running healthy"
+        self.fail_migration = False
+
+    def run(self, arguments, *, timeout=60, check=True):
+        self.calls.append(arguments)
+        if arguments[0] == "exec":
+            return "INSERT 0 1"
+        if arguments[0] == "inspect" and arguments[-1].endswith("-db"):
+            return self.db_state
+        if arguments[0] == "port" and arguments[-1] == "4152/tcp":
+            return self.public
+        if arguments[0] == "logs":
+            return "mock error mentioning testsecret"
+        output = super().run(arguments, timeout=timeout, check=check)
+        if arguments[0] == "run" and "eval" in arguments and self.fail_migration:
+            raise verifier.VerificationError("migration failed")
+        return output
+
+
+class DatabaseSmokeTests(unittest.TestCase):
+    def setUp(self):
+        self.location = "/sign-in?return_to=%2F"
+        self.payload = b'{"data":[{"label":"release_smoke"}]}'
+        self.public_status = 200
+        self.requests = []
+        self.docker = DatabaseDocker(self.serve("admin"), self.serve("public"))
+
+    def serve(self, endpoint):
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                # The last in-flight retry may be cancelled at the readiness deadline.
+                with contextlib.suppress(ConnectionError):
+                    self.respond()
+
+            def respond(self):
+                owner.requests.append((endpoint, self.path))
+                if endpoint == "public":
+                    self.send_response(owner.public_status)
+                elif self.path == "/":
+                    self.send_response(302)
+                    self.send_header("Location", owner.location)
+                elif self.path == "/api/apps" and self.headers["Accept"] == "application/json":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(owner.payload)))
+                    self.end_headers()
+                    self.wfile.write(owner.payload)
+                    return
+                else:
+                    self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *_arguments):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "127.0.0.1:" + str(server.server_port)
+
+    def smoke(self, target="admin"):
+        self.logs = io.StringIO()
+        with contextlib.redirect_stderr(self.logs):
+            verifier.smoke_admin(
+                self.docker, REPOSITORY + "@" + digest(target), "linux/arm64", target,
+                readiness_timeout=0.2, poll_interval=0.01,
+            )
+
+    def test_admin_runs_migration_then_uses_default_command_without_public_credentials(self):
+        self.smoke()
+        db, migration, app = [args for args in self.docker.calls if args[0] == "run"]
+        self.assertIn("postgres:16", db)
+        self.assertIn("listen_addresses=127.0.0.1", db)
+        self.assertIn("127.0.0.1::14153", db)
+        self.assertNotIn("127.0.0.1::4152", db)
+        self.assertEqual(db.count("--publish"), 1)
+        database = db[db.index("--name") + 1]
+        self.assertEqual(migration[-3:], [
+            "/app/bin/gsmlg_app_admin", "eval", "GsmlgAppAdmin.Release.migrate()"
+        ])
+        self.assertTrue(any(args[0:2] == ["exec", database] and "release_smoke" in args[-1]
+                            for args in self.docker.calls))
+        for args in [migration, app]:
+            self.assertIn("container:" + database, args)
+            self.assertIn("linux/arm64", args)
+            self.assertIn("ADMIN_PORT=14153", args)
+            keys = {arg.partition("=")[0] for arg in args if "=" in arg}
+            self.assertEqual(keys, {
+                "ADMIN_SECRET_KEY_BASE", "TOKEN_SIGNING_SECRET", "ADMIN_PORT", "DATABASE_URL"
+            })
+        self.assertEqual(app[-1], REPOSITORY + "@" + digest("admin"))
+        self.assertEqual(self.requests, [("admin", "/"), ("admin", "/api/apps")])
+        self.assertFalse(self.docker.containers)
+        self.assertEqual(len(self.docker.removed), 3)
+        self.assertEqual(self.docker.removed[-1], database)
+
+    def test_backend_checks_both_default_listeners(self):
+        self.smoke("backend")
+        db, migration, app = [args for args in self.docker.calls if args[0] == "run"]
+        self.assertIn("127.0.0.1::4152", db)
+        self.assertIn("127.0.0.1::4153", db)
+        self.assertIn("/app/bin/gsmlg_app_backend", migration)
+        self.assertTrue(any(arg.startswith("SECRET_KEY_BASE=") for arg in app))
+        self.assertEqual(app[-1], REPOSITORY + "@" + digest("backend"))
+        self.assertEqual(self.requests, [("admin", "/"), ("admin", "/api/apps"), ("public", "/")])
+        self.assertFalse(self.docker.containers)
+
+    def test_backend_rejects_failed_public_listener(self):
+        self.public_status = 503
+        with self.assertRaisesRegex(verifier.VerificationError, "public HTTP readiness"):
+            self.smoke("backend")
+        self.assertFalse(self.docker.containers)
+
+    def test_rejects_offsite_redirect_without_following(self):
+        self.location = "https://example.invalid/sign-in"
+        with self.assertRaisesRegex(verifier.VerificationError, "admin HTTP readiness"):
+            self.smoke()
+        self.assertFalse(self.docker.containers)
+        self.assertNotIn(("admin", "/api/apps"), self.requests)
+
+    def test_rejects_empty_or_malformed_catalog(self):
+        for payload in (b'{"data":[]}', b'not json'):
+            with self.subTest(payload=payload):
+                self.payload = payload
+                with self.assertRaisesRegex(verifier.VerificationError, "catalog HTTP readiness"):
+                    self.smoke()
+                self.assertFalse(self.docker.containers)
+
+    def test_failed_database_does_not_attempt_migration(self):
+        self.docker.db_state = "exited unhealthy"
+        with self.assertRaisesRegex(verifier.VerificationError, "PostgreSQL failed"):
+            self.smoke()
+        self.assertFalse(self.docker.containers)
+        self.assertEqual(len(self.docker.removed), 1)
+
+    def test_app_failure_still_cleans_up_its_database(self):
+        self.docker.state = "exited"
+        with self.assertRaisesRegex(verifier.VerificationError, "container exited"):
+            self.smoke("backend")
+        self.assertFalse(self.docker.containers)
+        self.assertEqual(len(self.docker.removed), 3)
+        self.assertTrue(self.docker.removed[-1].endswith("-db"))
+
+    def test_migration_failure_removes_both_containers_and_redacts_logs(self):
+        self.docker.fail_migration = True
+        with (
+            mock.patch.object(verifier.secrets, "token_urlsafe", return_value="testsecret"),
+            self.assertRaisesRegex(verifier.VerificationError, "migration failed"),
+        ):
+            self.smoke()
+        self.assertFalse(self.docker.containers)
+        self.assertEqual(len(self.docker.removed), 2)
+        self.assertFalse(self.requests)
+        self.assertIn("[redacted]", self.logs.getvalue())
+        self.assertNotIn("testsecret", self.logs.getvalue())
+
+
 class DockerTransportTests(unittest.TestCase):
+    def test_database_password_stays_out_of_argv_and_docker_error_details(self):
+        password = "temporary-db-password"
+        url = f"ecto://postgres:{password}@127.0.0.1:5432/postgres"
+        args = ["run", "--env", "DATABASE_URL=" + url, "image"]
+        result = subprocess.CompletedProcess(args, 1, "", f"failure: {url} ({password})")
+        with mock.patch.object(verifier.subprocess, "run", return_value=result) as run:
+            with self.assertRaises(verifier.VerificationError) as error:
+                verifier.Docker().run(args)
+        self.assertNotIn(password, str(run.call_args.args[0]))
+        self.assertEqual(run.call_args.kwargs["env"]["DATABASE_URL"], url)
+        self.assertNotIn(password, str(error.exception))
+
     def test_timeout_error_does_not_include_runtime_secrets(self):
         secret = "generated-secret-that-must-not-be-printed"
         args = ["run", "--env", "SECRET_KEY_BASE=" + secret, "image"]

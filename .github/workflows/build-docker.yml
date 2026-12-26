@@ -1,6 +1,17 @@
 name: Build Docker Image
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      target:
+        type: string
+        default: all
   workflow_dispatch:
     inputs:
       version:
@@ -19,12 +30,54 @@ on:
           - admin
           - public
 
+concurrency:
+  group: gsmlg-backend-images
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Check version and pin the source commit
+        id: revision
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          [[ "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,120}$ ]]
+          [[ ! "$VERSION" =~ ^latest(-admin|-public)?$ ]]
+          [[ "$TARGET" =~ ^(all|admin|backend|public)$ ]]
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: source
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.source.outputs.sha }}
+
+  test:
+    needs: source
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      revision: ${{ needs.source.outputs.sha }}
+
   build:
+    needs: [source, ci, test]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -35,25 +88,24 @@ jobs:
         include:
           - target: backend
             tag_suffix: ''
-            latest_suffix: ''
           - target: admin
             tag_suffix: '-admin'
-            latest_suffix: '-admin'
           - target: public
             tag_suffix: '-public'
-            latest_suffix: '-public'
 
     steps:
       - name: Check if target matches
         id: check
         run: |
-          if [[ "${{ github.event.inputs.target }}" != "all" ]] && [[ "${{ github.event.inputs.target }}" != "${{ matrix.target }}" ]]; then
+          if [[ "${{ inputs.target }}" != "all" ]] && [[ "${{ inputs.target }}" != "${{ matrix.target }}" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout code
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.source.outputs.sha }}
 
       - name: Read source revision
         if: steps.check.outputs.skip != 'true'
@@ -85,8 +137,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
           tags: |
-            type=raw,value=${{ github.event.inputs.version }}${{ matrix.tag_suffix }}
-            type=raw,value=latest${{ matrix.latest_suffix }}
+            type=raw,value=${{ inputs.version }}${{ matrix.tag_suffix }}
 
       - name: Build and push Docker image
         if: steps.check.outputs.skip != 'true'
@@ -98,24 +149,25 @@ jobs:
           push: true
           tags: |
             ${{ steps.meta.outputs.tags }}
-            ${{ matrix.target == 'public' && format('{0}/{1}/gsmlg-app-public:{2}', env.REGISTRY, github.repository_owner, github.event.inputs.version) || '' }}
-            ${{ matrix.target == 'public' && format('{0}/{1}/gsmlg-app-public:latest', env.REGISTRY, github.repository_owner) || '' }}
+            ${{ matrix.target == 'public' && format('{0}/{1}/gsmlg-app-public:{2}', env.REGISTRY, github.repository_owner, inputs.version) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            RELEASE_VERSION=${{ github.event.inputs.version }}
+            RELEASE_VERSION=${{ inputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   verify-images:
     name: Verify Published Images
-    needs: build
+    needs: [source, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.source.outputs.sha }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -130,17 +182,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify manifests, pulls, and public startup
+      - name: Check images and promote latest after all variants start
         env:
           IMAGE_REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           PUBLIC_IMAGE_REPOSITORY: ${{ env.REGISTRY }}/${{ github.repository_owner }}/gsmlg-app-public
-          RELEASE_VERSION: ${{ github.event.inputs.version }}
-          RELEASE_TARGET: ${{ github.event.inputs.target }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TARGET: ${{ inputs.target }}
         run: |
           python3 .github/scripts/verify_release_images.py \
             --repository "$IMAGE_REPOSITORY" \
             --public-repository "$PUBLIC_IMAGE_REPOSITORY" \
-            --version "$RELEASE_VERSION" \
+            --version "$RELEASE_VERSION" --version-only --promote-latest \
             --target "$RELEASE_TARGET" \
             --source-sha "$(git rev-parse HEAD)"
 
@@ -151,8 +203,8 @@ jobs:
     steps:
       - name: Build Summary
         env:
-          RELEASE_TARGET: ${{ github.event.inputs.target }}
-          RELEASE_VERSION: ${{ github.event.inputs.version }}
+          RELEASE_TARGET: ${{ inputs.target }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           {
             echo "## Docker Build Summary"
