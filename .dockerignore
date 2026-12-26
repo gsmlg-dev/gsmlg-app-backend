@@ -1,0 +1,13 @@
+.git
+.github
+**/.env
+**/.env.*
+.envrc
+.devenv*
+.trees
+**/node_modules
+_build
+deps
+cover
+tmp
+erl_crash.dump

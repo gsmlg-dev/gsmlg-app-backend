@@ -187,6 +187,14 @@ docker build --target public -t gsmlg-app-public .
 docker run --rm -p 4152:4152 -e SECRET_KEY_BASE gsmlg-app-public
 ```
 
+The **Image Preflight** workflow builds all three targets on native AMD64 and
+ARM64 runners. Run it manually or on pull requests that change release inputs.
+It checks the loaded images by ID, rejects embedded runtime credentials, and
+starts the default commands against temporary infrastructure. No application
+images, Git tags or releases are published. Admin uses a custom port and
+Backend checks both default listeners. Public reads its bundled catalog
+without a database.
+
 The **Release** workflow takes a Git revision and a version such as `1.2.0`.
 It pins a commit for CI, tests, image builds and the Git tag. The workflow
 pushes versioned images for `linux/amd64` and `linux/arm64`, verifies the
