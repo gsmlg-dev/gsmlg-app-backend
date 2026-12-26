@@ -1,8 +1,13 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
   push:
-    branches: [ '*' ]
+    branches: [ '**' ]
 
 jobs:
   release-image-checks:
@@ -11,6 +16,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Test release image verification
         run: python3 -m unittest discover -s .github/scripts -p 'test_verify_release_images.py'
@@ -22,6 +29,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Set up Elixir
         uses: erlef/setup-beam@v1
@@ -51,6 +60,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Set up Elixir
         uses: erlef/setup-beam@v1
@@ -80,6 +91,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Set up Elixir
         uses: erlef/setup-beam@v1
@@ -109,6 +122,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Set up Elixir
         uses: erlef/setup-beam@v1
@@ -131,9 +146,9 @@ jobs:
       - name: Restore Dialyzer PLT cache
         uses: actions/cache@v4
         with:
-          path: priv/plts
+          path: _build/dev/dialyxir_*.plt*
           key: ${{ runner.os }}-dialyzer-${{ hashFiles('**/mix.lock') }}
           restore-keys: ${{ runner.os }}-dialyzer-
 
       - name: Run Dialyzer
-        run: mix dialyzer --halt-exit-status
+        run: mix dialyzer

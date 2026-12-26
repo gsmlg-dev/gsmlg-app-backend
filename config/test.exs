@@ -77,6 +77,8 @@ config :swoosh, :api_client, false
 config :phoenix, :plug_init_mode, :runtime
 
 # Configure Ash Authentication for tests
+config :gsmlg_app_admin, token_signing_secret: "test_jwt_signing_secret_for_testing_only"
+
 config :ash_authentication,
   token_signing_secret: "test_jwt_signing_secret_for_testing_only"
 

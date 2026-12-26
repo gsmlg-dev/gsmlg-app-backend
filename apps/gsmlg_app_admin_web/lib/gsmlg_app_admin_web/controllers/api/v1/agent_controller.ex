@@ -127,7 +127,18 @@ defmodule GsmlgAppAdminWeb.Api.V1.AgentController do
         })
         |> halt()
 
-      raw_messages == [] ->
+      params["stream"] == true or params["max_iterations"] not in [nil, 1] ->
+        conn
+        |> put_status(400)
+        |> json(
+          RequestHelpers.error_body(
+            :openai,
+            "invalid_request_error",
+            "Agents support one non-streaming Backplane request. Omit stream and max_iterations or use false and 1."
+          )
+        )
+
+      not is_list(raw_messages) or raw_messages == [] ->
         conn
         |> put_status(400)
         |> json(%{
@@ -148,10 +159,8 @@ defmodule GsmlgAppAdminWeb.Api.V1.AgentController do
         {messages, caller_system} = normalize_agent_messages(raw_messages)
 
         opts = [
-          stream: params["stream"] == true,
           model: params["model"] || agent.model,
-          max_iterations:
-            min(params["max_iterations"] || agent.max_iterations, agent.max_iterations),
+          max_iterations: min(1, agent.max_iterations),
           caller_system: caller_system,
           request_ip: RequestHelpers.client_ip(conn)
         ]

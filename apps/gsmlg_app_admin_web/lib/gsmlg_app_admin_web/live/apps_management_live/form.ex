@@ -37,6 +37,7 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
 
   @impl true
   def mount(params, _session, socket) do
+    socket = assign(socket, :store_link_error, nil)
     {:ok, apply_action(socket, socket.assigns.live_action, params)}
   end
 
@@ -62,19 +63,7 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
     selected_platforms =
       if app.platforms, do: app.platforms, else: []
 
-    store_links =
-      if is_list(app.store_links) && app.store_links != [] do
-        Enum.map(app.store_links, fn link ->
-          %{
-            id: link.id,
-            store_type: link.store_type,
-            url: link.url,
-            display_order: link.display_order
-          }
-        end)
-      else
-        []
-      end
+    store_links = Enum.map(app.store_links, &Map.take(&1, [:store_type, :url]))
 
     socket
     |> assign(:page_title, "Edit App")
@@ -295,6 +284,10 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
 
                 <div class="divider">Store Links</div>
 
+                <p :if={@store_link_error} id="store-link-error" role="alert" class="text-error">
+                  {@store_link_error}
+                </p>
+
                 <div class="space-y-3">
                   <%= for {link, index} <- Enum.with_index(@store_links) do %>
                     <div class="flex flex-col gap-2 sm:flex-row sm:items-start">
@@ -364,23 +357,16 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
       |> AshPhoenix.Form.validate(Map.put(app_params, "platforms", platforms))
       |> to_form()
 
-    store_links = get_store_links_from_params(params)
-
     {:noreply,
      socket
      |> assign(:form, form)
      |> assign(:selected_platforms, platforms)
-     |> assign(:store_links, store_links)}
+     |> assign_store_links(params)}
   end
 
   @impl true
   def handle_event("add_store_link", _params, socket) do
-    new_link = %{
-      id: nil,
-      store_type: :appstore,
-      url: "",
-      display_order: length(socket.assigns.store_links)
-    }
+    new_link = %{store_type: :appstore, url: ""}
 
     {:noreply, assign(socket, :store_links, socket.assigns.store_links ++ [new_link])}
   end
@@ -389,76 +375,70 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
   def handle_event("remove_store_link", %{"index" => index_str}, socket) do
     index = String.to_integer(index_str)
     store_links = List.delete_at(socket.assigns.store_links, index)
-    {:noreply, assign(socket, :store_links, store_links)}
+    {:noreply, assign(socket, store_links: store_links, store_link_error: nil)}
   end
 
   @impl true
   def handle_event("save", %{"app" => app_params} = params, socket) do
     platforms = get_platforms_from_params(params)
-    store_links = get_store_links_from_params(params)
 
     app_params =
       app_params
       |> Map.put("platforms", platforms)
       |> maybe_set_display_order(socket)
 
-    save_app(socket, socket.assigns.live_action, app_params, store_links)
-  end
+    socket =
+      socket
+      |> assign(:selected_platforms, platforms)
+      |> assign_store_links(params)
 
-  defp save_app(socket, :new, app_params, store_links) do
-    case AshPhoenix.Form.submit(socket.assigns.form.source, params: app_params) do
-      {:ok, app} ->
-        Enum.each(store_links, fn link ->
-          if link.url && link.url != "" do
-            Apps.create_store_link(%{
-              app_id: app.id,
-              store_type: link.store_type,
-              url: link.url,
-              display_order: link[:display_order] || 0
-            })
-          end
-        end)
-
-        {:noreply,
-         socket
-         |> put_flash(:info, "App created successfully")
-         |> push_navigate(to: ~p"/apps")}
-
-      {:error, form} ->
-        {:noreply, assign(socket, :form, to_form(form))}
+    if socket.assigns.store_link_error do
+      {:noreply, socket}
+    else
+      save_app(socket, app_params)
     end
   end
 
-  defp save_app(socket, :edit, app_params, store_links) do
-    case AshPhoenix.Form.submit(socket.assigns.form.source, params: app_params) do
-      {:ok, app} ->
-        existing_links = Apps.get_app_with_store_links!(app.id).store_links
+  defp save_app(socket, app_params) do
+    form = socket.assigns.form.source
 
-        Enum.each(existing_links, fn link ->
-          Apps.delete_store_link(link)
-        end)
-
-        store_links
-        |> Enum.with_index()
-        |> Enum.each(fn {link, index} ->
-          if link.url && link.url != "" do
-            Apps.create_store_link(%{
-              app_id: app.id,
-              store_type: link.store_type,
-              url: link.url,
-              display_order: index
-            })
-          end
-        end)
-
-        {:noreply,
-         socket
-         |> put_flash(:info, "App updated successfully")
-         |> push_navigate(to: ~p"/apps")}
-
-      {:error, form} ->
-        {:noreply, assign(socket, :form, to_form(form))}
+    save_app = fn ->
+      AshPhoenix.Form.submit(form, params: app_params, action_opts: [return_notifications?: true])
     end
+
+    case Apps.save_with_store_links(save_app, socket.assigns.store_links) do
+      {:ok, _app} ->
+        message =
+          if socket.assigns.live_action == :new,
+            do: "App created successfully",
+            else: "App updated successfully"
+
+        {:noreply, socket |> put_flash(:info, message) |> push_navigate(to: ~p"/apps")}
+
+      {:error, %AshPhoenix.Form{} = invalid_form} ->
+        {:noreply, assign(socket, :form, to_form(invalid_form))}
+
+      # Ash may roll back the enclosing transaction directly on a database constraint.
+      {:error, %Ash.Changeset{resource: App, errors: errors}} ->
+        form = AshPhoenix.Form.validate(form, app_params)
+        invalid_form = Enum.reduce(errors, form, &AshPhoenix.Form.add_error(&2, &1))
+        {:noreply, assign(socket, :form, to_form(invalid_form))}
+
+      {:error, reason} ->
+        {:noreply,
+         assign(socket,
+           form: to_form(AshPhoenix.Form.validate(form, app_params)),
+           store_link_error: link_error(reason)
+         )}
+    end
+  end
+
+  defp link_error({:store_link, index, %Ash.Error.Invalid{}}) do
+    "Store link #{index + 1} is invalid. Choose a store and enter an http:// or https:// URL."
+  end
+
+  defp link_error(_reason) do
+    "Could not save the app and its store links. No changes were saved."
   end
 
   defp get_platforms_from_params(params) do
@@ -475,28 +455,35 @@ defmodule GsmlgAppAdminWeb.AppsManagementLive.Form do
     end
   end
 
-  defp get_store_links_from_params(params) do
-    case params do
-      %{"store_links" => links} when is_map(links) ->
+  defp assign_store_links(socket, %{"store_links" => links}) do
+    if is_map(links) and Enum.all?(links, &valid_link_row?/1) do
+      store_links =
         links
-        |> Enum.sort_by(fn {k, _v} -> String.to_integer(k) end)
-        |> Enum.map(fn {_k, v} ->
-          %{
-            id: nil,
-            store_type:
-              if((v["store_type"] || "other") in ~w(appstore playstore fdroid other),
-                do: String.to_existing_atom(v["store_type"] || "other"),
-                else: :other
-              ),
-            url: v["url"] || "",
-            display_order: 0
-          }
+        |> Enum.sort_by(fn {index, _} -> String.to_integer(index) end)
+        |> Enum.map(fn {_, row} ->
+          type =
+            Enum.find_value(@store_types, fn {_label, value} ->
+              if to_string(value) == row["store_type"], do: value
+            end)
+
+          %{store_type: type, url: row["url"]}
         end)
 
-      _ ->
-        []
+      assign(socket, store_links: store_links, store_link_error: nil)
+    else
+      assign(socket, :store_link_error, "Invalid store link data. No changes were saved.")
     end
   end
+
+  # Removing the last row already cleared the assign via remove_store_link.
+  defp assign_store_links(socket, _params), do: assign(socket, :store_link_error, nil)
+
+  defp valid_link_row?({index, %{"store_type" => type, "url" => url}}) do
+    is_binary(index) and String.match?(index, ~r/^[0-9]+\z/) and is_binary(type) and
+      is_binary(url)
+  end
+
+  defp valid_link_row?(_row), do: false
 
   defp maybe_set_display_order(params, socket) do
     if socket.assigns.live_action == :new &&

@@ -8,6 +8,7 @@ defmodule GsmlgAppAdmin.AI.Client do
   """
 
   alias GsmlgAppAdmin.AI.BackplaneClient
+  alias GsmlgAppAdmin.AI.BackplaneStream
 
   @doc """
   Sends a chat completion request through Backplane.
@@ -24,8 +25,11 @@ defmodule GsmlgAppAdmin.AI.Client do
     api_format = Keyword.get(opts, :api_format, :openai)
 
     case BackplaneClient.post(request_path(api_format), request_body(api_format, request), opts) do
-      {:ok, body} -> {:ok, normalize_response(api_format, body, request.model)}
-      {:error, reason} -> {:error, reason}
+      {:ok, body} ->
+        {:ok, Map.put(normalize_response(api_format, body, request.model), :raw_body, body)}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -36,21 +40,22 @@ defmodule GsmlgAppAdmin.AI.Client do
   """
   def stream_with_callback(request, callback, opts \\ []) do
     api_format = Keyword.get(opts, :api_format, :openai)
-    body = request_body(api_format, Map.put(request, :stream, true))
+    relay = fn _frame, decoded -> dispatch_decoded_sse(decoded, api_format, callback) end
+    with {:ok, _usage} <- stream_events(request, relay, opts), do: {:ok, :streaming_complete}
+  end
 
-    into = fn {:data, data}, {req, resp} ->
-      {events, buffer} = split_sse_events(to_string(resp.body || "") <> data)
-      Enum.each(events, &handle_sse_event(&1, api_format, callback))
-      {:cont, {req, %{resp | body: buffer}}}
-    end
+  @doc "Relays complete SSE frames, returning usage only after the protocol terminator."
+  def stream_events(request, callback, opts) do
+    format = Keyword.get(opts, :api_format, :openai)
+    body = request_body(format, Map.put(request, :stream, true))
+    opts = Keyword.put(opts, :into, BackplaneStream.into(format, callback))
 
-    case BackplaneClient.post(request_path(api_format), body, Keyword.put(opts, :into, into)) do
-      {:ok, _body} -> {:ok, :streaming_complete}
-      {:error, reason} -> {:error, reason}
+    with {:ok, usage} <-
+           request_path(format)
+           |> BackplaneClient.post(body, opts)
+           |> BackplaneStream.finish() do
+      {:ok, normalize_usage(usage)}
     end
-  rescue
-    e ->
-      {:error, "Streaming failed: #{Exception.message(e)}"}
   end
 
   @doc """
@@ -87,7 +92,7 @@ defmodule GsmlgAppAdmin.AI.Client do
 
     %{
       "model" => request.model,
-      "messages" => Enum.map(request.messages || [], &message_for_anthropic/1),
+      "messages" => Enum.map(request.messages || [], &wire_message/1),
       "max_tokens" => param(params, :max_tokens) || 4096,
       "stream" => request[:stream] == true
     }
@@ -95,6 +100,7 @@ defmodule GsmlgAppAdmin.AI.Client do
     |> maybe_put("temperature", param(params, :temperature))
     |> maybe_put("top_p", param(params, :top_p))
     |> maybe_put("tools", request[:tools])
+    |> maybe_put("tool_choice", request[:tool_choice])
   end
 
   defp request_body(_openai, request) do
@@ -110,6 +116,7 @@ defmodule GsmlgAppAdmin.AI.Client do
     |> maybe_put("top_p", param(params, :top_p))
     |> maybe_put("tools", request[:tools])
     |> maybe_put("tool_choice", request[:tool_choice])
+    |> maybe_put("stream_options", request[:stream_options])
   end
 
   defp openai_messages(request) do
@@ -120,24 +127,15 @@ defmodule GsmlgAppAdmin.AI.Client do
         system -> [%{"role" => "system", "content" => system}]
       end
 
-    system_messages ++ Enum.map(request.messages || [], &message_for_openai/1)
+    system_messages ++ Enum.map(request.messages || [], &wire_message/1)
   end
 
-  defp message_for_openai(message) do
-    %{
-      "role" => to_string(message[:role] || message["role"]),
-      "content" => message[:content] || message["content"] || ""
-    }
-    |> maybe_put("tool_call_id", message[:tool_call_id] || message["tool_call_id"])
-    |> maybe_put("tool_calls", message[:tool_calls] || message["tool_calls"])
-    |> maybe_put("name", message[:name] || message["name"])
-  end
+  defp wire_message(%{"role" => _} = message), do: message
 
-  defp message_for_anthropic(message) do
-    %{
-      "role" => to_string(message[:role] || message["role"]),
-      "content" => message[:content] || message["content"] || ""
-    }
+  defp wire_message(message) do
+    message
+    |> Map.new(fn {key, value} -> {to_string(key), value} end)
+    |> Map.update!("role", &to_string/1)
   end
 
   defp param(params, key), do: params[key] || params[to_string(key)]
@@ -148,8 +146,12 @@ defmodule GsmlgAppAdmin.AI.Client do
     %{
       content: anthropic_text(body["content"] || body[:content]),
       model: body["model"] || body[:model] || fallback_model,
-      usage: normalize_anthropic_usage(body["usage"] || body[:usage]),
-      tool_calls: []
+      usage: normalize_usage(body["usage"] || body[:usage]),
+      tool_calls:
+        Enum.filter(
+          List.wrap(body["content"] || body[:content]),
+          &match?(%{"type" => "tool_use"}, &1)
+        )
     }
   end
 
@@ -185,76 +187,17 @@ defmodule GsmlgAppAdmin.AI.Client do
 
   defp anthropic_text(_content), do: ""
 
-  defp normalize_usage(nil), do: %{}
-
-  defp normalize_usage(usage) when is_map(usage) do
-    prompt =
-      usage[:input_tokens] || usage["input_tokens"] || usage[:prompt_tokens] ||
-        usage["prompt_tokens"] || 0
-
-    completion =
-      usage[:output_tokens] || usage["output_tokens"] || usage[:completion_tokens] ||
-        usage["completion_tokens"] || 0
-
-    total = usage[:total_tokens] || usage["total_tokens"] || prompt + completion
-
-    %{
-      prompt_tokens: prompt,
-      completion_tokens: completion,
-      total_tokens: total
-    }
+  defp normalize_usage(usage) when is_map(usage) and map_size(usage) > 0 do
+    prompt = param(usage, :input_tokens) || param(usage, :prompt_tokens)
+    completion = param(usage, :output_tokens) || param(usage, :completion_tokens)
+    total = param(usage, :total_tokens) || sum_tokens(prompt, completion)
+    %{prompt_tokens: prompt, completion_tokens: completion, total_tokens: total}
   end
 
-  defp normalize_anthropic_usage(nil), do: %{}
+  defp normalize_usage(_), do: %{}
 
-  defp normalize_anthropic_usage(usage) when is_map(usage) do
-    prompt = usage["input_tokens"] || usage[:input_tokens] || 0
-    completion = usage["output_tokens"] || usage[:output_tokens] || 0
-
-    %{
-      prompt_tokens: prompt,
-      completion_tokens: completion,
-      total_tokens: usage["total_tokens"] || usage[:total_tokens] || prompt + completion
-    }
-  end
-
-  # -- Private: SSE Parsing --
-
-  defp split_sse_events(buffer) do
-    parts = Regex.split(~r/\r?\n\r?\n/, buffer)
-
-    if Regex.match?(~r/\r?\n\r?\n$/, buffer) do
-      {Enum.reject(parts, &(&1 == "")), ""}
-    else
-      {parts |> Enum.drop(-1) |> Enum.reject(&(&1 == "")), List.last(parts) || ""}
-    end
-  end
-
-  defp handle_sse_event(event, api_format, callback) do
-    event
-    |> event_data()
-    |> dispatch_sse_data(api_format, callback)
-  end
-
-  defp event_data(event) do
-    event
-    |> String.split(~r/\r?\n/)
-    |> Enum.filter(&String.starts_with?(&1, "data:"))
-    |> Enum.map(fn line ->
-      line |> String.replace_prefix("data:", "") |> String.trim_leading()
-    end)
-    |> Enum.join("\n")
-  end
-
-  defp dispatch_sse_data("", _api_format, _callback), do: :ok
-  defp dispatch_sse_data("[DONE]", _api_format, _callback), do: :ok
-
-  defp dispatch_sse_data(data, api_format, callback) do
-    case Jason.decode(data) do
-      {:ok, decoded} -> dispatch_decoded_sse(decoded, api_format, callback)
-      {:error, _} -> :ok
-    end
-  end
+  defp sum_tokens(a, b) when is_integer(a) and is_integer(b), do: a + b
+  defp sum_tokens(_, _), do: nil
 
   defp dispatch_decoded_sse(decoded, :anthropic, callback) do
     delta = decoded["delta"] || %{}

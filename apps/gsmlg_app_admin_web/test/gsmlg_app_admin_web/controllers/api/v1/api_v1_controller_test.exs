@@ -9,6 +9,13 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
   use GsmlgAppAdminWeb.ConnCase
 
   alias GsmlgAppAdmin.AI.ApiKey
+  alias GsmlgAppAdmin.AI.ApiUsageLog
+  alias GsmlgAppAdminWeb.Api.V1.ChatCompletionsController
+
+  defmodule DisconnectedClient do
+    def send_chunked(payload, 200, _headers), do: {:ok, nil, payload}
+    def chunk(_payload, _frame), do: {:error, :closed}
+  end
 
   setup do
     original_backplane = Application.get_env(:gsmlg_app_admin, :backplane, [])
@@ -62,7 +69,7 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
       Application.put_env(:gsmlg_app_admin, :backplane, original_backplane)
     end)
 
-    :ok
+    {:ok, stub: stub}
   end
 
   defp create_user do
@@ -909,7 +916,274 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
     end
   end
 
+  defp send_chat(conn, key, endpoint, params) do
+    base = %{"model" => "test", "messages" => [%{"role" => "user", "content" => "hello"}]}
+
+    conn
+    |> put_req_header("authorization", "Bearer #{key}")
+    |> put_req_header("content-type", "application/json")
+    |> post("/api/v1/" <> endpoint, Map.merge(base, params))
+  end
+
+  describe "native Backplane payloads" do
+    test "preserves images, tool blocks and the provider stop reason", %{conn: conn, stub: stub} do
+      {raw, _key} = create_api_key([:messages])
+
+      tool = %{
+        "type" => "tool_use",
+        "id" => "id1",
+        "name" => "lookup",
+        "input" => %{"city" => "NY"}
+      }
+
+      image = %{
+        "type" => "image",
+        "source" => %{"type" => "url", "url" => "https://example.com/a.jpg"}
+      }
+
+      result = %{"type" => "tool_result", "tool_use_id" => "id1", "content" => "OK"}
+
+      params = %{
+        "system" => [%{"type" => "text", "text" => "test"}],
+        "tool_choice" => %{"type" => "auto"},
+        "messages" => [
+          %{"role" => "user", "content" => [image]},
+          %{"role" => "assistant", "content" => [tool]},
+          %{"role" => "user", "content" => [result]}
+        ]
+      }
+
+      response = %{
+        "id" => "msg_native",
+        "type" => "message",
+        "stop_reason" => "tool_use",
+        "content" => [%{"type" => "text", "text" => "ok"}, tool]
+      }
+
+      Req.Test.stub(stub, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        assert Map.take(Jason.decode!(body), Map.keys(params)) == params
+        Req.Test.json(conn, response)
+      end)
+
+      assert conn |> send_chat(raw, "messages", params) |> json_response(200) == response
+    end
+
+    test "keeps OpenAI tools, null content and all choices", %{conn: conn, stub: stub} do
+      {raw, _key} = create_api_key([:chat_completions])
+
+      assistant = %{
+        "role" => "assistant",
+        "content" => nil,
+        "tool_calls" => [
+          %{"id" => "c1", "function" => %{"name" => "lookup", "arguments" => "{}"}}
+        ]
+      }
+
+      messages = [assistant, %{"role" => "tool", "tool_call_id" => "c1", "content" => "ok"}]
+
+      response = %{
+        "id" => "upstream-id",
+        "choices" => [
+          %{"message" => assistant, "finish_reason" => "tool_calls"},
+          %{"finish_reason" => "length"}
+        ]
+      }
+
+      Req.Test.stub(stub, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        assert Jason.decode!(body)["messages"] == messages
+        Req.Test.json(conn, response)
+      end)
+
+      assert conn
+             |> send_chat(raw, "chat/completions", %{"messages" => messages})
+             |> json_response(200) == response
+    end
+
+    test "a stored agent supplies its model and system prompt", %{conn: conn, stub: stub} do
+      {raw, _key} = create_api_key([:agents])
+
+      {:ok, agent} =
+        GsmlgAppAdmin.AI.Agent.create(%{
+          slug: "stored-agent",
+          name: "Test agent",
+          model: "stored-model",
+          system_prompt: "stored prompt"
+        })
+
+      Req.Test.stub(stub, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        assert %{
+                 "model" => "stored-model",
+                 "messages" => [%{"role" => "system", "content" => "stored prompt"} | _]
+               } = Jason.decode!(body)
+
+        Req.Test.json(conn, %{"choices" => [%{"message" => %{"content" => "agent success"}}]})
+      end)
+
+      response = send_chat(conn, raw, "agents/#{agent.slug}/chat", %{"model" => nil})
+      assert %{"content" => "agent success", "iterations" => 1} = json_response(response, 200)
+    end
+
+    test "agent options that cannot be honored are rejected", %{conn: conn} do
+      {raw, _key} = create_api_key([:agents])
+
+      for options <- [%{"stream" => true}, %{"max_iterations" => 2}] do
+        response = send_chat(conn, raw, "agents/stored-agent/chat", options)
+        assert %{"error" => %{"type" => "invalid_request_error"}} = json_response(response, 400)
+      end
+    end
+  end
+
+  describe "streaming responses" do
+    for {endpoint, scope, terminal} <- [
+          {"chat/completions", :chat_completions, "[DONE]"},
+          {"messages", :messages, "message_stop"}
+        ] do
+      test "#{endpoint} preserves an HTTP 429 before the first frame", %{conn: conn, stub: stub} do
+        {raw, key} = create_api_key([unquote(scope)])
+
+        Req.Test.stub(stub, fn conn ->
+          conn
+          |> put_status(429)
+          |> Req.Test.json(%{"type" => "error", "error" => %{"message" => "retry later"}})
+        end)
+
+        response = send_chat(conn, raw, unquote(endpoint), %{"stream" => true})
+        assert json_response(response, 429)["error"]["message"] == "retry later"
+        assert {:ok, [%{status: :rate_limited}]} = ApiUsageLog.for_api_key(key.id)
+      end
+
+      test "#{endpoint} reports truncated and failed streams without success markers", %{
+        conn: conn,
+        stub: stub
+      } do
+        for suffix <- ["", ~s(event: error\ndata: {"type":"error","error":{"message":"bad"}}\n\n)] do
+          {raw, key} = create_api_key([unquote(scope)])
+
+          Req.Test.stub(stub, fn conn ->
+            Req.Test.text(conn, ~s(data: {"id":"partial"}\n\n) <> suffix)
+          end)
+
+          response = send_chat(conn, raw, unquote(endpoint), %{"stream" => true})
+          assert response.status == 200
+          assert response.resp_body =~ "partial"
+          assert response.resp_body =~ "error"
+          refute response.resp_body =~ unquote(terminal)
+          assert {:ok, [%{status: :error}]} = ApiUsageLog.for_api_key(key.id)
+        end
+      end
+    end
+
+    test "a disconnected client stops the upstream task without waiting for its frame timeout", %{
+      conn: conn,
+      stub: stub
+    } do
+      {_raw, key} = create_api_key([:chat_completions])
+      observer = self()
+
+      Req.Test.stub(stub, fn upstream ->
+        send(observer, {:upstream, self()})
+        Plug.Conn.send_resp(upstream, 200, "data: {}\n\ndata: [DONE]\n\n")
+      end)
+
+      request = %{
+        "model" => "test",
+        "messages" => [%{"role" => "user", "content" => "hello"}],
+        "stream" => true
+      }
+
+      conn = %{conn | adapter: {DisconnectedClient, nil}}
+      response = conn |> assign(:api_key, key) |> ChatCompletionsController.create(request)
+      assert response.state == :chunked
+      assert_received {:upstream, worker}
+      refute Process.alive?(worker)
+      refute_received {:DOWN, _, :process, ^worker, _}
+    end
+
+    test "empty stream returns a gateway error before headers", %{conn: conn, stub: stub} do
+      {raw, key} = create_api_key([:chat_completions])
+      Req.Test.stub(stub, fn conn -> Req.Test.text(conn, "") end)
+      response = send_chat(conn, raw, "chat/completions", %{"stream" => true})
+      assert json_response(response, 502)["error"]["type"] == "api_error"
+      assert {:ok, [%{status: :error, total_tokens: nil}]} = ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "OpenAI tool arguments and final usage pass through unchanged", %{conn: conn, stub: stub} do
+      {raw, key} = create_api_key([:chat_completions])
+
+      frames = """
+      data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]}}]}
+
+      data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+
+      data: [DONE]
+
+      """
+
+      Req.Test.stub(stub, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        assert Jason.decode!(body)["stream_options"] == %{"include_usage" => true}
+        Req.Test.text(conn, frames)
+      end)
+
+      response =
+        send_chat(conn, raw, "chat/completions", %{
+          "stream" => true,
+          "stream_options" => %{"include_usage" => true}
+        })
+
+      assert response.resp_body == frames
+
+      assert {:ok, [%{status: :success, prompt_tokens: 3, completion_tokens: 2, total_tokens: 5}]} =
+               ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "Anthropic tool deltas and cumulative usage survive streaming", %{conn: conn, stub: stub} do
+      {raw, key} = create_api_key([:messages])
+
+      frames = """
+      event: message_start
+      data: {"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}
+
+      event: content_block_delta
+      data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+      event: message_delta
+      data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}
+
+      event: message_stop
+      data: {"type":"message_stop"}
+
+      """
+
+      Req.Test.stub(stub, fn conn -> Req.Test.text(conn, frames) end)
+      response = send_chat(conn, raw, "messages", %{"stream" => true})
+      assert response.resp_body == frames
+
+      assert {:ok,
+              [%{status: :success, prompt_tokens: 7, completion_tokens: 4, total_tokens: 11}]} =
+               ApiUsageLog.for_api_key(key.id)
+    end
+  end
+
   describe "streaming pre-validation" do
+    setup %{stub: stub} do
+      Req.Test.stub(stub, fn conn ->
+        case conn.request_path do
+          "/v1/chat/completions" ->
+            Req.Test.text(conn, "data: [DONE]\n\n")
+
+          "/v1/messages" ->
+            Req.Test.text(conn, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        end
+      end)
+
+      :ok
+    end
+
     test "chat completions streaming starts when local model restrictions pass",
          %{conn: conn} do
       {raw_key, _} = create_api_key([:chat_completions])

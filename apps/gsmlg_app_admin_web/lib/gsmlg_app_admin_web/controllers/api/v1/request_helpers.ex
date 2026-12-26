@@ -7,6 +7,42 @@ defmodule GsmlgAppAdminWeb.Api.V1.RequestHelpers do
 
   alias GsmlgAppAdmin.AI.BackplaneError
 
+  @doc "Retains native message blocks and tool IDs while applying local request limits."
+  def chat_request(params, format) do
+    messages = params["messages"]
+
+    %{
+      model: params["model"],
+      messages: normalize_messages(messages, format),
+      stream: params["stream"] == true,
+      tools: validate_tools(params["tools"]),
+      tool_choice: params["tool_choice"],
+      stream_options: if(params["stream"] == true, do: params["stream_options"]),
+      system: if(format == :anthropic, do: params["system"]),
+      params: %{
+        temperature: clamp_float(params["temperature"], 0.0, 2.0),
+        max_tokens: clamp_int(params["max_tokens"], 1, 100_000),
+        top_p: clamp_float(params["top_p"], 0.0, 1.0)
+      }
+    }
+  end
+
+  defp normalize_messages(messages, format) when is_list(messages) do
+    if Enum.all?(messages, &is_map/1) do
+      Enum.map(messages, fn
+        %{"role" => role} = message when format == :openai and role in ["system", "developer"] ->
+          message
+
+        message ->
+          Map.put(message, "role", to_string(safe_role(message["role"])))
+      end)
+    else
+      []
+    end
+  end
+
+  defp normalize_messages(_, _), do: []
+
   @doc """
   Converts a role string to an existing atom.
 

@@ -59,8 +59,6 @@ LABEL RELEASE_VERSION="${RELEASE_VERSION}"
 
 ENV REPLACE_OS_VARS=true \
     ERL_EPMD_PORT=4369 \
-    ERLCOOKIE=erlang_cookie \
-    DATABASE_URL=ecto://USER:PASS@HOST/DATABASE \
     POOL_SIZE=10
 
 ENV PATH=/app/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -70,8 +68,7 @@ ENV PATH=/app/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # =============================================================================
 FROM runtime-base AS backend
 
-ENV PORT=4152 \
-    SECRET_KEY_BASE=gsmlg_app_backend
+ENV PORT=4152 ADMIN_PORT=4153
 
 COPY --from=builder /build/_build/prod/rel/gsmlg_app_backend /app
 
@@ -84,8 +81,7 @@ CMD ["/app/bin/gsmlg_app_backend", "start"]
 # =============================================================================
 FROM runtime-base AS admin
 
-ENV PORT=4153 \
-    SECRET_KEY_BASE=gsmlg_app_admin
+ENV ADMIN_PORT=4153
 
 COPY --from=builder /build/_build/prod/rel/gsmlg_app_admin /app
 
@@ -98,8 +94,7 @@ CMD ["/app/bin/gsmlg_app_admin", "start"]
 # =============================================================================
 FROM runtime-base AS public
 
-ENV PORT=4152 \
-    SECRET_KEY_BASE=gsmlg_app
+ENV PORT=4152
 
 COPY --from=builder /build/_build/prod/rel/gsmlg_app /app
 

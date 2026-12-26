@@ -29,7 +29,7 @@ mix credo --strict               # CI enforces this — fix all Credo warnings
 mix dialyzer --halt-exit-status  # CI enforces this — fix all Dialyzer warnings
 ```
 
-CI runs four parallel checks on every push: compile (warnings-as-errors), format, credo --strict, and dialyzer.
+CI checks compilation, formatting, Credo, Dialyzer and the release image verification script. The Test workflow runs the umbrella tests against PostgreSQL 16.
 
 ## Technology Stack
 
@@ -44,7 +44,7 @@ CI runs four parallel checks on every push: compile (warnings-as-errors), format
 Four domains in `apps/gsmlg_app_admin/lib/gsmlg_app_admin/`:
 
 1. **`Accounts`** - Users + Tokens. AshAuthentication with password strategy + JWT. Roles: `:admin`, `:user`, `:moderator`. Custom actions: `:admin_create`, `:seed_admin`.
-2. **`AI`** - Providers + Conversations + Messages. 15+ preconfigured LLM providers (OpenAI-compatible API). Streaming via SSE. Thinking content separation (`<think>` tags + `reasoning_content` field).
+2. **`AI`** - Conversations, messages, Backplane configuration, API keys and agents. Backplane owns model routing and upstream provider credentials.
 3. **`Apps`** - App + StoreLink. Soft delete pattern (`is_active` flag). Manual ordering via `display_order`. Platforms: ios/android/macos/windows/linux.
 4. **`Blog`** - Post resource.
 
@@ -102,33 +102,29 @@ Admin CRUD → Public API → Public Web binary cache:
 
 ## Chat/AI Streaming Architecture
 
-1. Provider selection persisted via JavaScript `localStorage` hook
-2. User message saved → triggers `Task.async` for OpenAI-compatible streaming
-3. SSE chunks received → `send(parent, {:stream_chunk, chunk})` → `push_event` to JS
-4. Thinking content: primary from API `reasoning_content` field, fallback parses `<think>...</think>` tags
-5. On completion: assistant message saved with metadata (model, tokens, duration, tokens/sec)
+1. `ChatLive.Index` loads `GET /v1/models` via `GsmlgAppAdmin.AI.Client`. Preserve the full model ID, including colons, in `selected_provider_model` in localStorage.
+2. The LiveView saves the user message and uses `start_async` to stream `POST /v1/chat/completions` through Backplane. Match chunks and completion by conversation ID and request reference.
+3. Only the active conversation drives the UI. Persist replies to the original conversation with the model captured at send time, estimated token count and timing. Parse `reasoning_content` or fall back to `<think>` tags.
+4. API clients use the separate `/api/v1` gateway with local API keys, scopes and model restrictions. See the [AI Chat implementation](docs/ai-chat-implementation-summary.md).
 
 ## Development Environment (Nix)
 
-`devenv.nix` provides PostgreSQL 14 via **Unix socket** (no TCP, avoids port conflicts). Databases `gsmlg_app_admin_dev` and `gsmlg_app_admin_test` pre-created. User: `gsmlg_app`/`gsmlg_app`.
+`devenv.nix` provides PostgreSQL 14 over a Unix socket, creates `gsmlg_app_admin_dev` and `gsmlg_app_admin_test`, and sets `DATABASE_URL`, `DATABASE_URL_TEST`, `PGHOST` and `PGPORT` for local Mix commands.
 
-devenv exports these env vars (used by all Mix environments):
-- `DATABASE_URL` — dev database connection URL
-- `DATABASE_URL_TEST` — test database connection URL
-- `PGHOST` — Unix socket directory (Postgrex `socket_dir`)
+`mix setup` and `GsmlgAppAdmin.Release.setup()` seed the app catalog. [First administrator bootstrap](docs/development.md#first-administrator) is a separate one-time operation after migrations. Pass `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD_FILE` only to `GsmlgAppAdmin.Release.bootstrap_admin()`. It refuses to overwrite users or add a second administrator.
 
 ## Docker Multi-Stage Builds
 
-Three targets matching the three releases:
-```bash
-docker build --target backend -t gsmlg-app-backend:1.0.0 .    # Full (4152+4153)
-docker build --target admin -t gsmlg-app-backend:1.0.0-admin . # Admin only (4153)
-docker build --target public -t gsmlg-app-backend:1.0.0-public . # Public only (4152)
-```
+Choose `--target backend`, `--target admin` or `--target public` (default). For production Mix releases, set `MIX_ENV=prod`. The [Release workflow](.github/workflows/release.yml) pins the source commit and runs CI and tests before building images. Image verification includes both architectures, migrations for database-backed targets and startup checks before `latest` promotion and GitHub release creation.
 
 ## Environment Variables (Production)
 
-`DATABASE_URL`, `SECRET_KEY_BASE_WEB`, `SECRET_KEY_BASE_ADMIN`, `TOKEN_SIGNING_SECRET`, `DB_USERNAME`, `DB_PASSWORD`, `DB_HOST`, `DB_NAME`
+- `gsmlg_app` requires `SECRET_KEY_BASE`. `PORT` defaults to 4152.
+- `gsmlg_app_admin` requires `DATABASE_URL`, `ADMIN_SECRET_KEY_BASE` and `TOKEN_SIGNING_SECRET`. `ADMIN_PORT` defaults to 4153.
+- `gsmlg_app_backend` requires both sets. Release `eval` commands read the same [runtime configuration](config/runtime.exs).
+- Backplane uses `BACKPLANE_SERVER_URL` (default `http://localhost:4220`) and `BACKPLANE_AUTH_TOKEN` (fallback `BACKPLANE_API_KEY`). Saved `/ai-provider/config` values take precedence for requests.
+
+Existing deployments must manually rotate the previous signing secret and change any password from the old administrator seed. [Deployment instructions](README.md#deployment) cover database initialization and bootstrap.
 
 ## Router Organization
 
@@ -136,7 +132,7 @@ docker build --target public -t gsmlg-app-backend:1.0.0-public . # Public only (
 - Public: `/sign-in`, `/register`, `/reset`, `/api/apps`
 - Protected (controller): under `[:browser, :require_auth]`
 - Protected (LiveView): under `live_session :authenticated` with `on_mount` guards
-- Route ordering matters: specific paths like `/chat/settings` must come before parameterized `/chat/:id`
+- AI Chat uses `/chat` and `/chat/:id`. Backplane settings live at `/ai-provider/config`.
 
 **Public routes** (`apps/gsmlg_app_web/lib/gsmlg_app_web/router.ex`):
 - No authentication. Static pages, `/apps`, `/lookup/*` WHOIS API

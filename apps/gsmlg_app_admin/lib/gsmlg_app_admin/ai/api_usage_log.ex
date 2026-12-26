@@ -9,6 +9,8 @@ defmodule GsmlgAppAdmin.AI.ApiUsageLog do
     domain: GsmlgAppAdmin.AI,
     data_layer: AshPostgres.DataLayer
 
+  alias GsmlgAppAdmin.Repo
+
   postgres do
     table("ai_api_usage_logs")
     repo(GsmlgAppAdmin.Repo)
@@ -119,5 +121,43 @@ defmodule GsmlgAppAdmin.AI.ApiUsageLog do
     define(:create)
     define(:for_api_key, args: [:api_key_id])
     define(:recent, action: :recent)
+  end
+
+  @doc """
+  Summarizes all requests in the last 24 hours, independently of the recent log limit.
+  SQL sums ignore unknown token counts and return nil when none were reported.
+  """
+  def summary_24h(now \\ DateTime.utc_now()) do
+    import Ecto.Query, only: [from: 2]
+
+    since = DateTime.add(now, -24, :hour)
+    window = from(log in __MODULE__, where: log.created_at >= ^since and log.created_at <= ^now)
+
+    totals =
+      from(log in window,
+        select: %{
+          total_requests: count(),
+          reported_requests: count(log.total_tokens),
+          total_tokens: sum(log.total_tokens),
+          total_prompt_tokens: sum(log.prompt_tokens),
+          total_completion_tokens: sum(log.completion_tokens),
+          success_count: filter(count(), log.status == ^:success),
+          error_count: filter(count(), log.status == ^:error),
+          rate_limited_count: filter(count(), log.status == ^:rate_limited)
+        }
+      )
+      |> Repo.one!()
+
+    by_endpoint =
+      from(log in window, group_by: log.endpoint_type, select: {log.endpoint_type, count()})
+      |> Repo.all()
+      |> Map.new()
+
+    by_model =
+      from(log in window, group_by: log.model, select: {log.model, count()})
+      |> Repo.all()
+      |> Map.new()
+
+    Map.merge(totals, %{by_endpoint: by_endpoint, by_model: by_model})
   end
 end

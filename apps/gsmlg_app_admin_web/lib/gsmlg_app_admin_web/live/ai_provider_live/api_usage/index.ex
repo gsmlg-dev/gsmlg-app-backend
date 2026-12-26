@@ -9,7 +9,7 @@ defmodule GsmlgAppAdminWeb.AiProviderLive.ApiUsage.Index do
   @impl true
   def mount(_params, _session, socket) do
     {:ok, logs} = AI.list_recent_usage_logs()
-    summary = AI.usage_summary(logs)
+    summary = AI.ApiUsageLog.summary_24h()
     {:ok, assign(socket, logs: logs, summary: summary, page_title: "API Usage")}
   end
 

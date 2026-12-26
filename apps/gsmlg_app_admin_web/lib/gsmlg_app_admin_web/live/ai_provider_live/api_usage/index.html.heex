@@ -4,16 +4,29 @@
       <h1 class="text-3xl font-semibold leading-8 text-on-surface">API Usage Logs</h1>
     </div>
 
+    <h2 class="text-lg font-semibold mb-2">Last 24 hours</h2>
     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
       <div class="rounded-lg border border-outline-variant bg-surface-container p-4 shadow-sm">
         <div class="text-sm text-on-surface-variant">Total Requests</div>
-        <div class="text-2xl font-bold">{@summary.total_requests}</div>
+        <div id="usage-requests" class="text-2xl font-bold">{@summary.total_requests}</div>
+        <div :if={@summary.rate_limited_count > 0} class="text-xs text-on-surface-variant">
+          {@summary.rate_limited_count} rate limited
+        </div>
       </div>
       <div class="rounded-lg border border-outline-variant bg-surface-container p-4 shadow-sm">
-        <div class="text-sm text-on-surface-variant">Total Tokens</div>
-        <div class="text-2xl font-bold">{@summary.total_tokens}</div>
-        <div class="text-xs text-on-surface-variant">
-          {@summary.total_prompt_tokens} prompt / {@summary.total_completion_tokens} completion
+        <div class="text-sm text-on-surface-variant">Total Tokens (reported)</div>
+        <div id="usage-tokens" class="text-2xl font-bold">
+          {if @summary.total_requests == 0, do: 0, else: @summary.total_tokens || "Unknown"}
+        </div>
+        <div :if={@summary.total_requests > 0} class="text-xs text-on-surface-variant">
+          {@summary.total_prompt_tokens || "Unknown"} prompt / {@summary.total_completion_tokens ||
+            "Unknown"} completion
+        </div>
+        <div
+          :if={@summary.reported_requests < @summary.total_requests}
+          class="text-xs text-on-surface-variant"
+        >
+          {@summary.reported_requests} of {@summary.total_requests} requests reported totals
         </div>
       </div>
       <div class="rounded-lg border border-outline-variant bg-surface-container p-4 shadow-sm">
@@ -44,8 +57,9 @@
       </div>
     </div>
 
+    <h2 class="text-lg font-semibold mb-2">Latest 100 requests</h2>
     <div class="overflow-x-auto">
-      <table class="table table-sm w-full">
+      <table id="usage-logs" class="table table-sm w-full">
         <thead>
           <tr>
             <th>Time</th>
@@ -62,7 +76,13 @@
             <td><span class="badge badge-sm badge-outline">{log.endpoint_type}</span></td>
             <td class="text-sm">{log.model}</td>
             <td class="text-sm">
-              <span class="opacity-70">{log.prompt_tokens}+{log.completion_tokens}=</span>{log.total_tokens}
+              <span class="token-total">{log.total_tokens || "Unknown"}</span>
+              <div
+                :if={!is_nil(log.prompt_tokens) or !is_nil(log.completion_tokens)}
+                class="text-xs opacity-70"
+              >
+                {log.prompt_tokens || "Unknown"} prompt / {log.completion_tokens || "Unknown"} completion
+              </div>
             </td>
             <td class="text-sm">
               {if log.duration_ms, do: "#{log.duration_ms}ms", else: "-"}

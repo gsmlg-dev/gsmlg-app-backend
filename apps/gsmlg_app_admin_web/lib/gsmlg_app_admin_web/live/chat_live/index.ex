@@ -5,6 +5,7 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
 
   use GsmlgAppAdminWeb, :live_view
 
+  alias Ecto.UUID
   alias GsmlgAppAdmin.AI
   alias GsmlgAppAdmin.AI.Client
 
@@ -27,12 +28,8 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
       |> assign(:current_conversation, nil)
       |> assign(:messages, [])
       |> assign(:input, "")
-      |> assign(:streaming, false)
-      |> assign(:streaming_content, "")
-      |> assign(:streaming_thinking, "")
-      |> assign(:streaming_start_time, nil)
-      |> assign(:streaming_token_count, 0)
-      |> assign(:loading, false)
+      |> put_private(:chat_replies, %{})
+      |> assign(:reply, nil)
       |> assign(:editing_conversation, nil)
       |> assign(:edit_title, "")
 
@@ -47,21 +44,26 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
   defp apply_action(socket, :index, _params) do
     socket
     |> assign(:page_title, "AI Chat")
+    |> assign(:current_conversation, nil)
+    |> assign(:messages, [])
+    |> assign(:reply, nil)
+    |> clear_input()
   end
 
   defp apply_action(socket, :conversation, %{"id" => id}) do
+    user_id = socket.assigns.current_user.id
+
     case AI.get_conversation_with_messages(id) do
-      {:ok, conversation} ->
+      {:ok, %{user_id: ^user_id} = conversation} ->
         socket
         |> assign(:current_conversation, conversation)
         |> assign(:messages, conversation.messages || [])
         |> assign(:page_title, conversation.title)
+        |> assign(:reply, socket.private.chat_replies[conversation.id])
+        |> clear_input()
 
-      {:error, _} ->
-        # Conversation was deleted or doesn't exist, redirect to chat index
+      _ ->
         socket
-        |> assign(:current_conversation, nil)
-        |> assign(:messages, [])
         |> put_flash(:error, "Conversation not found")
         |> push_navigate(to: ~p"/chat")
     end
@@ -69,25 +71,14 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
 
   @impl true
   def handle_event("select_provider", %{"provider_model" => provider_model}, socket) do
-    model = parse_model_selection(provider_model)
-
-    socket =
-      socket
-      |> assign(:selected_model, model)
-      |> push_event("save_provider_selection", %{provider_model: model})
-
-    {:noreply, socket}
+    {:noreply, select_model(socket, provider_model)}
   end
 
   @impl true
-  def handle_event("restore_provider_selection", %{"provider_model" => provider_model}, socket) do
-    {:noreply, assign(socket, :selected_model, parse_model_selection(provider_model))}
-  end
-
-  # Legacy handler for old format
-  @impl true
-  def handle_event("restore_provider_selection", %{"provider_id" => provider_id}, socket) do
-    {:noreply, assign(socket, :selected_model, provider_id)}
+  def handle_event("restore_provider_selection", params, socket) do
+    saved = params["provider_model"] || params["provider_id"]
+    model = restore_model(saved, socket.assigns.models)
+    {:noreply, select_model(socket, model)}
   end
 
   @impl true
@@ -98,43 +89,51 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
   @impl true
   def handle_event("send_message", %{"message" => message}, socket) do
     cond do
-      String.trim(message) == "" ->
+      socket.assigns.reply != nil or String.trim(message) == "" ->
         {:noreply, socket}
 
       is_nil(socket.assigns.current_user) ->
         {:noreply, put_flash(socket, :error, "Please log in to send messages")}
 
+      is_nil(socket.assigns.selected_model) ->
+        {:noreply, put_flash(socket, :error, "No Backplane model selected")}
+
       true ->
-        socket = ensure_conversation(socket)
-        send_user_message(socket, message)
+        case ensure_conversation(socket) do
+          {:ok, socket} ->
+            send_user_message(socket, message)
+
+          {:error, _reason} ->
+            {:noreply, put_flash(socket, :error, "Failed to create conversation")}
+        end
     end
   end
 
   @impl true
   def handle_event("new_conversation", _params, socket) do
-    socket =
-      socket
-      |> assign(:current_conversation, nil)
-      |> assign(:messages, [])
-      |> assign(:input, "")
-
-    {:noreply, socket}
+    {:noreply, push_patch(socket, to: ~p"/chat")}
   end
 
   @impl true
   def handle_event("delete_conversation", %{"id" => id}, socket) do
-    conversation = AI.get_conversation_with_messages!(id)
-    {:ok, _} = Ash.destroy(conversation)
+    user_id = socket.assigns.current_user.id
 
-    socket =
-      socket
-      |> assign(:current_conversation, nil)
-      |> assign(:messages, [])
-      |> load_conversations()
-      |> put_flash(:info, "Conversation deleted")
-      |> push_patch(to: ~p"/chat")
+    with {:ok, %{user_id: ^user_id} = conversation} <- AI.get_conversation_with_messages(id),
+         :ok <- Ash.destroy(conversation) do
+      socket =
+        socket
+        |> cancel_reply(conversation.id)
+        |> load_conversations()
+        |> put_flash(:info, "Conversation deleted")
 
-    {:noreply, socket}
+      if current_conversation?(socket, conversation.id) do
+        {:noreply, push_patch(socket, to: ~p"/chat")}
+      else
+        {:noreply, socket}
+      end
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Failed to delete conversation")}
+    end
   end
 
   @impl true
@@ -165,8 +164,7 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
           {:ok, updated_conversation} ->
             # Update current_conversation if it's the one being edited
             socket =
-              if socket.assigns.current_conversation &&
-                   socket.assigns.current_conversation.id == updated_conversation.id do
+              if current_conversation?(socket, updated_conversation.id) do
                 assign(socket, :current_conversation, updated_conversation)
               else
                 socket
@@ -206,220 +204,204 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
   defp ensure_conversation(socket) do
     case socket.assigns.current_conversation do
       nil -> create_conversation(socket)
-      _conversation -> socket
+      _conversation -> {:ok, socket}
     end
   end
 
   defp create_conversation(socket) do
-    user = socket.assigns.current_user
+    attrs = %{title: "New Chat", user_id: socket.assigns.current_user.id, model_params: %{}}
 
-    {:ok, conversation} =
-      AI.create_conversation(%{
-        title: "New Chat",
-        user_id: user.id,
-        model_params: %{}
-      })
+    case AI.create_conversation(attrs) do
+      {:ok, conversation} ->
+        socket =
+          socket
+          |> assign(:current_conversation, conversation)
+          |> load_conversations()
+          |> push_patch(to: ~p"/chat/#{conversation.id}")
 
-    assign(socket, :current_conversation, conversation)
-  end
+        {:ok, socket}
 
-  defp send_user_message(socket, content) do
-    conversation = socket.assigns.current_conversation
-
-    user_message_params = %{
-      conversation_id: conversation.id,
-      role: :user,
-      content: content
-    }
-
-    {:ok, user_message} = AI.add_message(conversation.id, user_message_params)
-
-    socket =
-      socket
-      |> assign(:input, "")
-      |> assign(:loading, true)
-      |> assign(:streaming, true)
-      |> assign(:streaming_content, "")
-      |> assign(:streaming_thinking, "")
-      |> assign(:streaming_start_time, System.monotonic_time(:millisecond))
-      |> assign(:streaming_token_count, 0)
-      |> update(:messages, fn messages -> messages ++ [user_message] end)
-      |> push_event("clear_input", %{})
-      |> push_event("stream_start", %{})
-
-    # Send to AI in background
-    send(self(), {:request_ai_response, conversation.id})
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({:request_ai_response, _conversation_id}, socket) do
-    selected_model = socket.assigns.selected_model
-    messages = Enum.map(socket.assigns.messages, &format_message_for_api/1)
-
-    parent = self()
-
-    Task.async(fn ->
-      request = %{
-        model: selected_model,
-        system: nil,
-        messages: messages,
-        stream: true,
-        params: %{}
-      }
-
-      result =
-        if selected_model do
-          Client.stream_with_callback(
-            request,
-            fn chunk ->
-              send(parent, {:stream_chunk, chunk})
-              chunk
-            end,
-            api_format: :openai
-          )
-        else
-          {:error, "No Backplane model selected"}
-        end
-
-      send(parent, {:stream_complete, result})
-    end)
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({:stream_chunk, {:thinking, chunk}}, socket) do
-    # Handle thinking/reasoning content separately
-    updated_thinking = socket.assigns.streaming_thinking <> chunk
-    # Estimate tokens: roughly 4 characters per token
-    chunk_tokens = max(1, div(String.length(chunk), 4))
-    new_token_count = socket.assigns.streaming_token_count + chunk_tokens
-
-    socket =
-      socket
-      |> assign(:streaming_thinking, updated_thinking)
-      |> assign(:streaming_token_count, new_token_count)
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({:stream_chunk, {:content, chunk}}, socket) do
-    # Handle regular content
-    updated_content = socket.assigns.streaming_content <> chunk
-    # Estimate tokens: roughly 4 characters per token
-    chunk_tokens = max(1, div(String.length(chunk), 4))
-    new_token_count = socket.assigns.streaming_token_count + chunk_tokens
-
-    socket =
-      socket
-      |> assign(:streaming_content, updated_content)
-      |> assign(:streaming_token_count, new_token_count)
-      |> push_event("stream_chunk", %{content: updated_content})
-
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({:stream_complete, result}, socket) do
-    socket = handle_stream_complete_result(socket, result)
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({ref, _result}, socket) when is_reference(ref) do
-    # Ignore async task completion messages
-    {:noreply, socket}
-  end
-
-  @impl true
-  def handle_info({:DOWN, _ref, :process, _pid, _reason}, socket) do
-    # Ignore task down messages
-    {:noreply, socket}
-  end
-
-  defp handle_stream_complete_result(socket, {:error, error_message}) do
-    socket
-    |> reset_streaming_state()
-    |> put_flash(:error, error_message)
-  end
-
-  defp handle_stream_complete_result(socket, {:ok, _}) do
-    content = socket.assigns.streaming_content
-    streaming_thinking = socket.assigns.streaming_thinking
-    has_content = String.trim(content) != "" || String.trim(streaming_thinking) != ""
-
-    if has_content do
-      save_assistant_response(socket)
-    else
-      socket
-      |> reset_streaming_state()
-      |> put_flash(:error, "No response received from AI provider")
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  defp save_assistant_response(socket) do
-    conversation = socket.assigns.current_conversation
-    content = socket.assigns.streaming_content
-    streaming_thinking = socket.assigns.streaming_thinking
-    selected_model = socket.assigns.selected_model
-    start_time = socket.assigns.streaming_start_time
-    token_count = socket.assigns.streaming_token_count
+  defp clear_input(socket) do
+    socket
+    |> assign(:input, "")
+    |> push_event("clear_input", %{})
+  end
 
-    # Calculate response speed
-    end_time = System.monotonic_time(:millisecond)
-    duration_seconds = max(1, end_time - (start_time || end_time)) / 1000
-    tokens_per_second = Float.round(token_count / duration_seconds, 1)
+  defp send_user_message(socket, content) do
+    id = socket.assigns.current_conversation.id
 
-    # Use streaming_thinking if available (from API reasoning_content field)
-    # Otherwise, try to parse <think>...</think> tags from content
+    case AI.add_message(id, %{role: :user, content: content}) do
+      {:ok, message} ->
+        socket =
+          socket
+          |> clear_input()
+          |> update(:messages, &(&1 ++ [message]))
+          |> start_reply(id)
+
+        {:noreply, socket}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Failed to save message")}
+    end
+  end
+
+  # Keep background replies private. Only the current conversation drives the rendered reply.
+  defp start_reply(socket, id) do
+    request = %{
+      model: socket.assigns.selected_model,
+      system: nil,
+      messages: Enum.map(socket.assigns.messages, &format_message_for_api/1),
+      stream: true,
+      params: %{}
+    }
+
+    ref = make_ref()
+    parent = self()
+
+    reply = %{
+      ref: ref,
+      model: request.model,
+      started_at: System.monotonic_time(:millisecond),
+      token_count: 0,
+      content: "",
+      thinking: ""
+    }
+
+    socket
+    |> put_reply(id, reply)
+    |> push_event("stream_start", %{})
+    |> start_async({:chat, id, ref}, fn ->
+      callback = fn chunk -> send(parent, {:stream_chunk, id, ref, chunk}) end
+      Client.stream_with_callback(request, callback, api_format: :openai)
+    end)
+  end
+
+  @impl true
+  def handle_info({:stream_chunk, id, ref, {field, chunk}}, socket)
+      when field in [:content, :thinking] do
+    case socket.private.chat_replies[id] do
+      %{ref: ^ref} = reply ->
+        tokens = max(1, div(String.length(chunk), 4))
+
+        reply =
+          reply
+          |> Map.update!(field, &(&1 <> chunk))
+          |> Map.update!(:token_count, &(&1 + tokens))
+
+        socket = put_reply(socket, id, reply)
+
+        if field == :content and current_conversation?(socket, id) do
+          {:noreply, push_event(socket, "stream_chunk", %{content: reply.content})}
+        else
+          {:noreply, socket}
+        end
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  @impl true
+  def handle_async({:chat, id, ref}, result, socket) do
+    case socket.private.chat_replies[id] do
+      %{ref: ^ref} = reply ->
+        socket = put_reply(socket, id, nil)
+        {:noreply, finish_reply(socket, id, reply, result)}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  defp current_conversation?(socket, id) do
+    match?(%{id: ^id}, socket.assigns.current_conversation)
+  end
+
+  defp put_reply(socket, id, reply) do
+    replies = socket.private.chat_replies
+    replies = if reply, do: Map.put(replies, id, reply), else: Map.delete(replies, id)
+    socket = put_private(socket, :chat_replies, replies)
+
+    if current_conversation?(socket, id), do: assign(socket, :reply, reply), else: socket
+  end
+
+  defp cancel_reply(socket, id) do
+    case socket.private.chat_replies[id] do
+      nil ->
+        socket
+
+      %{ref: ref} ->
+        socket
+        |> cancel_async({:chat, id, ref})
+        |> put_reply(id, nil)
+    end
+  end
+
+  defp finish_reply(socket, id, reply, {:ok, {:ok, _}}) do
+    if String.trim(reply.content) == "" and String.trim(reply.thinking) == "" do
+      reply_error(socket, id, "No response received from AI provider")
+    else
+      save_assistant_response(socket, id, reply)
+    end
+  end
+
+  defp finish_reply(socket, id, _reply, _failure) do
+    reply_error(socket, id, "Failed to receive AI response")
+  end
+
+  defp reply_error(socket, id, message) do
+    if current_conversation?(socket, id), do: put_flash(socket, :error, message), else: socket
+  end
+
+  defp save_assistant_response(socket, id, reply) do
+    elapsed_ms = System.monotonic_time(:millisecond) - reply.started_at
+    duration_seconds = max(1, elapsed_ms) / 1000
+
     {thinking, answer} =
-      if streaming_thinking != "" do
-        {streaming_thinking, content}
+      if reply.thinking != "" do
+        {reply.thinking, reply.content}
       else
-        parse_thinking_content(content)
+        parse_thinking_content(reply.content)
       end
 
-    # For full content storage, combine thinking + answer
-    full_content =
+    content =
       if thinking && thinking != "" do
         "<think>#{thinking}</think>\n\n#{answer}"
       else
-        content
+        reply.content
       end
 
-    # Build assistant message params
-    model_name = selected_model || "Assistant"
-
-    assistant_message_params = %{
-      conversation_id: conversation.id,
+    attrs = %{
       role: :assistant,
-      content: full_content,
+      content: content,
       metadata: %{
-        model: model_name,
+        model: reply.model,
         provider: "Backplane",
         thinking: thinking,
         answer: answer,
-        tokens: token_count,
+        tokens: reply.token_count,
         duration_seconds: Float.round(duration_seconds, 2),
-        tokens_per_second: tokens_per_second
+        tokens_per_second: Float.round(reply.token_count / duration_seconds, 1)
       }
     }
 
-    case AI.add_message(conversation.id, assistant_message_params) do
+    case AI.add_message(id, attrs) do
       {:ok, assistant_message} ->
-        socket
-        |> reset_streaming_state()
-        |> update(:messages, fn messages -> messages ++ [assistant_message] end)
-        |> push_event("stream_end", %{content: answer})
-        |> load_conversations()
+        if current_conversation?(socket, id) do
+          socket
+          |> update(:messages, &(&1 ++ [assistant_message]))
+          |> push_event("stream_end", %{content: answer})
+        else
+          socket
+        end
 
-      {:error, _error} ->
-        socket
-        |> reset_streaming_state()
-        |> put_flash(:error, "Failed to save assistant response")
+      {:error, _reason} ->
+        reply_error(socket, id, "Failed to save assistant response")
     end
   end
 
@@ -522,24 +504,6 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
 
   defp get_streaming_speed(_token_count, _start_time), do: nil
 
-  defp get_current_model_name(selected_model)
-       when is_binary(selected_model) and selected_model != "" do
-    selected_model
-  end
-
-  defp get_current_model_name(_selected_model), do: "Assistant"
-
-  # Reset streaming-related socket assigns to their default values
-  defp reset_streaming_state(socket) do
-    socket
-    |> assign(:loading, false)
-    |> assign(:streaming, false)
-    |> assign(:streaming_content, "")
-    |> assign(:streaming_thinking, "")
-    |> assign(:streaming_start_time, nil)
-    |> assign(:streaming_token_count, 0)
-  end
-
   defp load_backplane_models do
     case Client.list_models() do
       {:ok, %{"data" => models}} when is_list(models) ->
@@ -566,12 +530,27 @@ defmodule GsmlgAppAdminWeb.ChatLive.Index do
   defp first_model_id([model | _]), do: model.id
   defp first_model_id([]), do: nil
 
-  defp parse_model_selection(selection) when is_binary(selection) do
-    case String.split(selection, ":", parts: 2) do
-      [_legacy_provider_id, model] -> model
-      [model] -> model
+  defp select_model(socket, model) do
+    if Enum.any?(socket.assigns.models, &(&1.id == model)) do
+      socket
+      |> assign(:selected_model, model)
+      |> push_event("save_provider_selection", %{provider_model: model})
+    else
+      socket
     end
   end
 
-  defp parse_model_selection(_selection), do: nil
+  # Older storage used a provider UUID followed by a colon and the full model ID.
+  defp restore_model(saved, models) when is_binary(saved) do
+    with false <- Enum.any?(models, &(&1.id == saved)),
+         [provider_id, model] when byte_size(provider_id) == 36 <-
+           String.split(saved, ":", parts: 2),
+         {:ok, _uuid} <- UUID.cast(provider_id) do
+      model
+    else
+      _ -> saved
+    end
+  end
+
+  defp restore_model(_saved, _models), do: nil
 end

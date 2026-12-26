@@ -19,7 +19,7 @@
       <label class="label" for="chat-provider-model-sidebar">
         <span class="label-text font-semibold">Backplane Model</span>
       </label>
-      <form phx-change="select_provider">
+      <form id="chat-model-sidebar" phx-change="select_provider">
         <select
           id="chat-provider-model-sidebar"
           class="select select-bordered w-full"
@@ -101,7 +101,11 @@
             {(@current_conversation && @current_conversation.title) || "AI Chat"}
           </h1>
           <!-- Model Selector in Header -->
-          <form phx-change="select_provider" class="flex items-center gap-2">
+          <form
+            id="chat-model-header"
+            phx-change="select_provider"
+            class="flex items-center gap-2"
+          >
             <label for="chat-provider-model-header" class="text-sm text-on-surface-variant">
               Model:
             </label>
@@ -174,42 +178,42 @@
           </div>
         <% end %>
 
-        <%= if @streaming do %>
+        <%= if @reply do %>
           <div
             class="chat chat-start"
-            id="streaming-message"
+            id={"streaming-message-#{@current_conversation.id}"}
             phx-hook="StreamingMarkdown"
           >
             <div class="chat-header flex items-center gap-2">
-              {get_current_model_name(@selected_model)}
+              {@reply.model}
               <span class="text-xs opacity-50">
-                <%= if @streaming_token_count > 0 do %>
-                  <% speed = get_streaming_speed(@streaming_token_count, @streaming_start_time) %> ~{@streaming_token_count}tokens<%= if speed do %>
+                <%= if @reply.token_count > 0 do %>
+                  <% speed = get_streaming_speed(@reply.token_count, @reply.started_at) %> ~{@reply.token_count}tokens<%= if speed do %>
                     ({speed}t/s)
                   <% end %>
                 <% end %>
               </span>
               <%!-- Show "Thinking..." only when thinking is active and content hasn't started --%>
-              <%= if @streaming_thinking != "" and @streaming_content == "" do %>
+              <%= if @reply.thinking != "" and @reply.content == "" do %>
                 <span class="badge badge-ghost badge-sm">
                   <.dm_mdi name="brain" class="w-3 h-3 mr-1" /> Thinking...
                 </span>
               <% end %>
             </div>
             <div class="chat-bubble chat-bubble-secondary max-w-[80%] overflow-x-auto">
-              <%= if @streaming_thinking != "" do %>
+              <%= if @reply.thinking != "" do %>
                 <%!-- streaming attribute only when thinking is still active (content not started) --%>
-                <thinking-box {if @streaming_content == "", do: [streaming: true], else: []}>
+                <thinking-box {if @reply.content == "", do: [streaming: true], else: []}>
                   <el-dm-markdown
                     theme="auto"
-                    {if @streaming_content == "", do: [streaming: true], else: []}
+                    {if @reply.content == "", do: [streaming: true], else: []}
                   >
-                    {@streaming_thinking}
+                    {@reply.thinking}
                   </el-dm-markdown>
                 </thinking-box>
               <% end %>
               <!-- Answer content -->
-              <el-dm-markdown theme="auto" streaming>{@streaming_content}</el-dm-markdown>
+              <el-dm-markdown theme="auto" streaming>{@reply.content}</el-dm-markdown>
             </div>
           </div>
         <% end %>
@@ -230,7 +234,7 @@
                   id="message-textarea"
                   placeholder="Type your message... (Cmd+Enter or Ctrl+Enter to send)"
                   class="w-full p-3 min-h-[3rem] max-h-[12rem] resize-none overflow-y-auto bg-transparent outline-none"
-                  disabled={@loading}
+                  disabled={not is_nil(@reply)}
                   rows="2"
                   phx-update="ignore"
                 ><%= @input %></textarea>
@@ -244,12 +248,12 @@
             <button
               type="button"
               class="btn btn-primary"
-              disabled={@loading || String.trim(@input) == ""}
+              disabled={not is_nil(@reply) || String.trim(@input) == ""}
               phx-click="send_message"
               phx-value-message={@input}
               aria-label="Send message"
             >
-              <%= if @loading do %>
+              <%= if @reply do %>
                 <span class="loading loading-spinner loading-sm"></span>
               <% else %>
                 <.dm_mdi name="send" class="w-5 h-5" />

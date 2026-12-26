@@ -16,9 +16,17 @@ defmodule GsmlgAppAdmin.Release do
   Setup (create + migrate + seed):
       bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.setup"
 
+  Provision the first administrator after migrations:
+      bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.bootstrap_admin()"
+
   Rollback:
       bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.rollback(GsmlgAppAdmin.Repo, 20240101000000)"
   """
+
+  alias GsmlgAppAdmin.Accounts.User
+  alias GsmlgAppAdmin.Repo
+
+  require Ash.Query
 
   @app :gsmlg_app_admin
 
@@ -55,8 +63,8 @@ defmodule GsmlgAppAdmin.Release do
         {:error, :already_up} ->
           IO.puts("Database #{inspect(repo)} already exists.")
 
-        {:error, reason} ->
-          IO.puts("Failed to create database #{inspect(repo)}: #{inspect(reason)}")
+        {:error, _reason} ->
+          raise "Failed to create database for #{inspect(repo)}"
       end
     end
   end
@@ -65,7 +73,7 @@ defmodule GsmlgAppAdmin.Release do
   Runs the seed file to populate initial data.
   """
   def seed do
-    load_app()
+    {:ok, _} = Application.ensure_all_started(@app)
 
     for repo <- repos() do
       {:ok, _, _} =
@@ -90,6 +98,82 @@ defmodule GsmlgAppAdmin.Release do
     create()
     migrate()
     seed()
+  end
+
+  @doc """
+  Creates the first administrator explicitly, without modifying any existing user.
+
+  Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD_FILE only for this
+  invocation. The file must contain a single password of at least 8 characters
+  and at most 72 bytes, without surrounding whitespace. LF and CRLF file
+  terminators are accepted.
+  """
+  @spec bootstrap_admin() :: :ok
+  def bootstrap_admin do
+    email = System.fetch_env!("BOOTSTRAP_ADMIN_EMAIL") |> String.trim()
+
+    unless Regex.match?(~r/^[^\s@]+@[^\s@]+$/, email) do
+      raise "Invalid BOOTSTRAP_ADMIN_EMAIL"
+    end
+
+    password = read_admin_password!()
+    {:ok, _} = Application.ensure_all_started(@app)
+    hashed_password = Bcrypt.hash_pwd_salt(password)
+
+    case Repo.transact(fn -> create_first_admin(email, hashed_password) end) do
+      {:ok, _user} -> IO.puts("Initial administrator created.")
+      {:error, :admin_exists} -> raise "An administrator already exists"
+      {:error, :email_in_use} -> raise "This email already belongs to a user"
+      {:error, _reason} -> raise "Could not create the initial administrator"
+    end
+  end
+
+  defp read_admin_password! do
+    path = System.fetch_env!("BOOTSTRAP_ADMIN_PASSWORD_FILE")
+
+    case File.read(path) do
+      {:ok, contents} ->
+        password = String.replace(contents, ~r/\r?\n\z/, "")
+
+        # The sign-in action trims strings. Do not provision an unusable hash.
+        unless byte_size(password) <= 72 and String.valid?(password) and
+                 String.length(password) >= 8 and String.trim(password) == password and
+                 not String.contains?(password, ["\n", "\r", "\0"]) do
+          raise "Expected a single password of 8+ characters, up to 72 bytes, without surrounding whitespace"
+        end
+
+        password
+
+      {:error, _reason} ->
+        raise "Cannot read BOOTSTRAP_ADMIN_PASSWORD_FILE"
+    end
+  end
+
+  defp create_first_admin(email, hashed_password) do
+    # Serialize the check and insert even when two release nodes bootstrap at once.
+    Repo.query!("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+
+    cond do
+      Ash.exists?(Ash.Query.filter(User, is_admin == true or role == :admin), authorize?: false) ->
+        {:error, :admin_exists}
+
+      Ash.exists?(Ash.Query.filter(User, email == ^email), authorize?: false) ->
+        {:error, :email_in_use}
+
+      true ->
+        attrs = %{
+          email: email,
+          hashed_password: hashed_password,
+          display_name: "Administrator",
+          status: :active,
+          email_verified: true,
+          email_verified_at: DateTime.utc_now(),
+          role: :admin,
+          is_admin: true
+        }
+
+        Ash.create(User, attrs, action: :seed_admin, authorize?: false)
+    end
   end
 
   @doc """

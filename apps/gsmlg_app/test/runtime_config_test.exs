@@ -34,6 +34,9 @@ defmodule GsmlgApp.RuntimeConfigTest do
              @admin_env["ADMIN_SECRET_KEY_BASE"]
 
     assert config[:gsmlg_app_admin_web][GsmlgAppAdminWeb.Endpoint][:http][:port] == 4321
+    assert config[:gsmlg_app_admin_web][GsmlgAppAdminWeb.Endpoint][:server] == true
+
+    assert config[:gsmlg_app_admin][:token_signing_secret] == @admin_env["TOKEN_SIGNING_SECRET"]
 
     assert config[:ash_authentication][:token_signing_secret] ==
              @admin_env["TOKEN_SIGNING_SECRET"]
@@ -47,6 +50,11 @@ defmodule GsmlgApp.RuntimeConfigTest do
   test "full release configures public and admin applications" do
     config = read_config!(@public_apps ++ @admin_apps, Map.merge(@public_env, @admin_env))
 
+    assert config[:gsmlg_app_web][GsmlgAppWeb.Endpoint][:server] == true
+    assert config[:gsmlg_app_admin_web][GsmlgAppAdminWeb.Endpoint][:server] == true
+    assert config[:gsmlg_app_web][GsmlgAppWeb.Endpoint][:http][:port] == 1324
+    assert config[:gsmlg_app_admin_web][GsmlgAppAdminWeb.Endpoint][:http][:port] == 4321
+
     assert config[:gsmlg_app_web][GsmlgAppWeb.Endpoint][:secret_key_base] ==
              @public_env["SECRET_KEY_BASE"]
 
@@ -55,8 +63,18 @@ defmodule GsmlgApp.RuntimeConfigTest do
     assert config[:gsmlg_app_admin_web][GsmlgAppAdminWeb.Endpoint][:secret_key_base] ==
              @admin_env["ADMIN_SECRET_KEY_BASE"]
 
+    assert config[:gsmlg_app_admin][:token_signing_secret] == @admin_env["TOKEN_SIGNING_SECRET"]
+
     assert config[:ash_authentication][:token_signing_secret] ==
              @admin_env["TOKEN_SIGNING_SECRET"]
+  end
+
+  test "blank signing secrets fail before the release starts" do
+    {output, status} =
+      evaluate_config(@admin_apps, Map.put(@admin_env, "TOKEN_SIGNING_SECRET", "  "))
+
+    assert status != 0
+    assert output =~ "TOKEN_SIGNING_SECRET is missing or blank"
   end
 
   for {release, apps, environment, required} <- [

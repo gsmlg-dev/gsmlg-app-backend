@@ -1,5 +1,14 @@
 import Config
 
+required = fn name ->
+  value = System.get_env(name)
+
+  if is_nil(value) or String.trim(value) == "",
+    do: raise("environment variable #{name} is missing or blank")
+
+  value
+end
+
 # Release applications are loaded before runtime configuration is evaluated.
 if Application.spec(:gsmlg_app_admin, :vsn) != nil do
   config :gsmlg_app_admin, :backplane,
@@ -8,12 +17,7 @@ if Application.spec(:gsmlg_app_admin, :vsn) != nil do
 end
 
 if config_env() == :prod and Application.spec(:gsmlg_app_web, :vsn) != nil do
-  secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      raise """
-      environment variable SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
+  secret_key_base = required.("SECRET_KEY_BASE")
 
   config :gsmlg_app_web, GsmlgAppWeb.Endpoint,
     server: true,
@@ -27,12 +31,7 @@ if config_env() == :prod and Application.spec(:gsmlg_app_web, :vsn) != nil do
 end
 
 if config_env() == :prod and Application.spec(:gsmlg_app_admin, :vsn) != nil do
-  database_url =
-    System.get_env("DATABASE_URL") ||
-      raise """
-      environment variable DATABASE_URL is missing.
-      For example: ecto://USER:PASS@HOST/DATABASE
-      """
+  database_url = required.("DATABASE_URL")
 
   maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
 
@@ -44,15 +43,10 @@ if config_env() == :prod and Application.spec(:gsmlg_app_admin, :vsn) != nil do
     socket_options: maybe_ipv6
 
   # Configure Ash Authentication JWT signing secret for production
-  jwt_signing_secret =
-    System.get_env("TOKEN_SIGNING_SECRET") ||
-      raise """
-      environment variable TOKEN_SIGNING_SECRET is missing.
-      Generate one with: openssl rand -base64 64
-      """
+  jwt_signing_secret = required.("TOKEN_SIGNING_SECRET")
 
-  config :ash_authentication,
-    token_signing_secret: jwt_signing_secret
+  config :gsmlg_app_admin, token_signing_secret: jwt_signing_secret
+  config :ash_authentication, token_signing_secret: jwt_signing_secret
 
   config :ash_authentication, :jwt, signing_secret: jwt_signing_secret
 end
@@ -63,14 +57,10 @@ if config_env() == :prod and Application.spec(:gsmlg_app_admin_web, :vsn) != nil
   # want to use a different value for prod and you most likely don't want
   # to check this value into version control, so we use an environment
   # variable instead.
-  secret_key_base =
-    System.get_env("ADMIN_SECRET_KEY_BASE") ||
-      raise """
-      environment variable ADMIN_SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
+  secret_key_base = required.("ADMIN_SECRET_KEY_BASE")
 
   config :gsmlg_app_admin_web, GsmlgAppAdminWeb.Endpoint,
+    server: true,
     http: [
       # Enable IPv6 and bind on all interfaces.
       # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.

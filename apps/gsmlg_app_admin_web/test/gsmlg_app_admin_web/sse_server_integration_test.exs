@@ -6,9 +6,11 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
   alias GsmlgAppAdminWeb.Endpoint
 
   @moduletag capture_log: true
-  @request_timeout 500
-  @event_interval 200
-  @event_count 9
+  # The first upstream event now precedes the HTTP 200 response. Allow for
+  # cold startup and API key verification, then stream for >3 normal deadlines.
+  @request_timeout 1_200
+  @event_interval 300
+  @event_count 13
 
   defmodule Backplane do
     @behaviour Plug
@@ -18,7 +20,15 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
     def call(conn, options) do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       request = Jason.decode!(body)
-      send(options[:observer], {:backplane_request, conn.request_path, request["stream"]})
+
+      upstream_auth? =
+        Plug.Conn.get_req_header(conn, "authorization") == ["Bearer upstream-test-only"] and
+          Plug.Conn.get_req_header(conn, "x-api-key") == []
+
+      send(
+        options[:observer],
+        {:backplane_request, conn.request_path, request["stream"], upstream_auth?}
+      )
 
       if request["stream"] do
         conn =
@@ -26,24 +36,45 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
           |> Plug.Conn.put_resp_content_type("text/event-stream")
           |> Plug.Conn.send_chunked(200)
 
-        Enum.reduce_while(1..options[:event_count], conn, fn index, conn ->
-          Process.sleep(options[:event_interval])
-          token = "token-#{index}"
+        first =
+          case conn.request_path do
+            "/v1/chat/completions" ->
+              ~s(data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n)
 
-          event =
-            case conn.request_path do
-              "/v1/chat/completions" ->
-                "data: #{Jason.encode!(%{choices: [%{delta: %{content: token}}]})}\n\n"
-
-              "/v1/messages" ->
-                "event: content_block_delta\ndata: #{Jason.encode!(%{type: "content_block_delta", index: 0, delta: %{type: "text_delta", text: token}})}\n\n"
-            end
-
-          case Plug.Conn.chunk(conn, event) do
-            {:ok, conn} -> {:cont, conn}
-            {:error, _reason} -> {:halt, conn}
+            "/v1/messages" ->
+              ~s(event: message_start\ndata: {"type":"message_start","message":{"role":"assistant"}}\n\n)
           end
-        end)
+
+        {:ok, conn} = Plug.Conn.chunk(conn, first)
+
+        conn =
+          Enum.reduce_while(1..options[:event_count], conn, fn index, conn ->
+            Process.sleep(options[:event_interval])
+            token = "token-#{index}"
+
+            event =
+              case conn.request_path do
+                "/v1/chat/completions" ->
+                  "data: #{Jason.encode!(%{choices: [%{delta: %{content: token}}]})}\n\n"
+
+                "/v1/messages" ->
+                  "event: content_block_delta\ndata: #{Jason.encode!(%{type: "content_block_delta", index: 0, delta: %{type: "text_delta", text: token}})}\n\n"
+              end
+
+            case Plug.Conn.chunk(conn, event) do
+              {:ok, conn} -> {:cont, conn}
+              {:error, _reason} -> {:halt, conn}
+            end
+          end)
+
+        last =
+          case conn.request_path do
+            "/v1/chat/completions" -> "data: [DONE]\n\n"
+            "/v1/messages" -> "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+          end
+
+        {:ok, conn} = Plug.Conn.chunk(conn, last)
+        conn
       else
         Process.sleep(options[:event_count] * options[:event_interval])
 
@@ -73,7 +104,7 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
     {:ok, _config} =
       AI.upsert_backplane_config(%{
         server_url: "http://127.0.0.1:#{upstream_port}",
-        auth_token: nil
+        auth_token: "upstream-test-only"
       })
 
     {:ok, user} =
@@ -117,12 +148,13 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
     assert {:ok, {:http_response, _, 200, _}} = :gen_tcp.recv(socket, 0, 5000)
     headers = read_headers(socket, [])
     assert {"content-type", "text/event-stream" <> _} = List.keyfind(headers, "content-type", 0)
+    assert System.monotonic_time(:millisecond) - started < 2 * @request_timeout
     body = chunked_body(socket)
 
     assert System.monotonic_time(:millisecond) - started >= 3 * @request_timeout
     assert_tokens(body)
     assert body =~ "data: [DONE]"
-    assert_receive {:backplane_request, "/v1/chat/completions", true}
+    assert_receive {:backplane_request, "/v1/chat/completions", true, true}
   end
 
   test "Anthropic SSE completes across multiple ordinary request deadlines", context do
@@ -131,19 +163,20 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
     assert {:ok, {:http_response, _, 200, _}} = :gen_tcp.recv(socket, 0, 5000)
     headers = read_headers(socket, [])
     assert {"content-type", "text/event-stream" <> _} = List.keyfind(headers, "content-type", 0)
+    assert System.monotonic_time(:millisecond) - started < 2 * @request_timeout
     body = chunked_body(socket)
 
     assert System.monotonic_time(:millisecond) - started >= 3 * @request_timeout
     assert_tokens(body)
     assert body =~ "event: message_stop"
-    assert_receive {:backplane_request, "/v1/messages", true}
+    assert_receive {:backplane_request, "/v1/messages", true, true}
   end
 
   test "ordinary JSON response still expires before a slow Backplane reply", context do
     started = System.monotonic_time(:millisecond)
     socket = request(context, "/api/v1/chat/completions", false)
 
-    assert_receive {:backplane_request, "/v1/chat/completions", false}, 1000
+    assert_receive {:backplane_request, "/v1/chat/completions", false, true}, @request_timeout
     assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2 * @request_timeout)
     elapsed = System.monotonic_time(:millisecond) - started
     assert elapsed >= div(@request_timeout, 2)
