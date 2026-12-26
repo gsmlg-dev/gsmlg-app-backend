@@ -4,76 +4,66 @@ This guide will help you set up a development environment for the GSMLG Platform
 
 ## Prerequisites
 
-- **Elixir 1.14+** with Erlang/OTP 25+
-- **PostgreSQL 13+**
+- **Elixir 1.18+** (CI runs Elixir 1.18 and Erlang/OTP 28)
+- **PostgreSQL 16+**
 - **Git**
 
 ## Quick Start
 
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd gsmlg-app-backend
-   ```
+Start PostgreSQL and configure the development and test databases as described
+below. Run the umbrella commands from the repository root.
 
-2. **Install dependencies**
-   ```bash
-   mix setup           # Install Elixir dependencies and setup database
-   mix assets.setup    # Install frontend dependencies
-   ```
+```bash
+git clone https://github.com/gsmlg-dev/gsmlg-app-backend.git
+cd gsmlg-app-backend
+mix setup
+mix phx.server
+```
 
-3. **Setup database**
-   ```bash
-   mix ecto.create
-   mix ecto.migrate
-   ```
-
-4. **Start the development servers**
-   ```bash
-   mix phx.server      # Starts all applications (ports 4152 & 4153)
-   ```
+`mix setup` fetches dependencies, installs frontend dependencies, runs
+`mix ecto.setup` and builds assets. The database seed populates the app catalog.
+[Provision the first administrator](#first-administrator) separately.
 
 ## Environment Variables
 
-Create a `.env` file in the root directory with the following variables:
+Export variables in your shell before running Mix. `devenv.nix` configures
+PostgreSQL 14 on a Unix socket with development and test databases. Run
+`devenv up postgres` and enter `devenv shell` in a second terminal to use it.
+
+| Variable | Local use |
+| --- | --- |
+| `DATABASE_URL` | Development PostgreSQL URL for `gsmlg_app_admin_dev` |
+| `DATABASE_URL_TEST` | Separate test PostgreSQL URL for `gsmlg_app_admin_test` |
+| `PGHOST`, `PGPORT` | PostgreSQL socket directory and port for devenv. For TCP, unset `PGHOST` and put the host and port in the URL. |
+| `SECRET_KEY_BASE_WEB`, `SECRET_KEY_BASE_ADMIN` | Optional overrides for the development Phoenix endpoints |
+| `TOKEN_SIGNING_SECRET` | Optional development override for AshAuthentication |
+| `BACKPLANE_SERVER_URL`, `BACKPLANE_AUTH_TOKEN` | [AI Chat connection](./quickstart-ai-chat.md) before a configuration is saved |
+
+### First Administrator
+
+On a freshly migrated database, supply a private password file outside the
+repository and your email for a single invocation. The file must contain one
+password of at least 8 characters and at most 72 bytes without surrounding
+whitespace. A final LF or CRLF is optional.
 
 ```bash
-# Database Configuration
-DB_USERNAME=gsmlg_app
-DB_PASSWORD=your_secure_password
-DB_HOST=localhost
-DB_NAME=gsmlg_app_admin_dev
-
-# Security Keys (generate new ones for production)
-SECRET_KEY_BASE_WEB=your_secret_key_here
-SECRET_KEY_BASE_ADMIN=your_secret_key_here
-TOKEN_SIGNING_SECRET=your_token_secret_here
-
-# Optional: Email Configuration
-MAILER_FROM=noreply@yourdomain.com
-MAILER_REPLY_TO=support@yourdomain.com
+BOOTSTRAP_ADMIN_EMAIL='admin@example.org' \
+BOOTSTRAP_ADMIN_PASSWORD_FILE="$HOME/.secrets/gsmlg-admin-password" \
+mix run -e 'GsmlgAppAdmin.Release.bootstrap_admin()'
 ```
 
-### Generating Secure Keys
-
-Generate secure keys using:
-
-```bash
-# Generate secret key bases
-mix phx.gen.secret
-mix phx.gen.secret
-
-# Generate token signing secret
-openssl rand -base64 64
-```
+Remove the temporary file after saving the password in your password manager.
+The standalone `apps/gsmlg_app_admin/priv/repo/seeds_admin_user.exs` script
+calls the same function. Both entry points fail if an administrator exists
+or another account uses the email. Existing users are left unchanged.
 
 ## Development Workflow
 
 ### Running Applications
 
-- **All applications**: `mix phx.server` (ports 4152, 4153)
-- **Admin only**: `mix phx.server -s gsmlg_app_admin` (port 4153)
-- **Public only**: `mix phx.server -s gsmlg_app` (port 4152)
+`mix phx.server` serves the [public site](http://localhost:4152) and
+[admin sign-in](http://localhost:4153/sign-in). Follow the
+[AI Chat quick start](./quickstart-ai-chat.md) to connect Backplane.
 
 ### Database Management
 
@@ -176,9 +166,9 @@ open cover/excoveralls.html
 
 ### Database Connection Issues
 
-1. Ensure PostgreSQL is running
-2. Check database credentials in `.env` file
-3. Create the database user: `CREATE USER gsmlg_app WITH PASSWORD 'your_password';`
+1. Ensure PostgreSQL is running.
+2. Check `DATABASE_URL` or `DATABASE_URL_TEST` and verify the role can access the target database.
+3. For devenv, check that `PGHOST` points to the socket directory and `PGPORT` matches the socket filename.
 
 ### Port Already in Use
 
@@ -186,41 +176,38 @@ open cover/excoveralls.html
 # Find process using port 4152 or 4153
 lsof -i :4152
 lsof -i :4153
-
-# Kill the process
-kill -9 <PID>
 ```
+
+If another `mix phx.server` is already running, use that server or stop it
+from its original terminal before restarting.
 
 ### Asset Build Issues
 
 ```bash
-# Clean and reinstall frontend dependencies
-rm -rf node_modules package-lock.json
+# Reinstall frontend dependencies and rebuild both apps
 mix assets.setup
 mix assets.build
 ```
 
 ## Production Deployment
 
-### Building Releases
+See the [release build and initialization commands](../README.md#deployment)
+for the three Docker targets and Mix releases. Set `MIX_ENV=prod` for release
+builds. Inject these variables at runtime, including for release `eval` tasks.
 
-```bash
-# Full backend release
-mix release gsmlg_app_backend
+- Public needs `SECRET_KEY_BASE` and listens on `PORT` (default 4152).
+- Admin needs `DATABASE_URL`, `ADMIN_SECRET_KEY_BASE` and `TOKEN_SIGNING_SECRET`
+  and listens on `ADMIN_PORT` (default 4153). `POOL_SIZE` defaults to 10.
+- The full backend requires both sets of variables.
 
-# Admin-only release
-mix release gsmlg_app_admin
+Generate each secret separately with `mix phx.gen.secret` and store it in
+your deployment's secret manager. The development Phoenix key names differ
+from the production names.
 
-# Public app release
-mix release gsmlg_app
-```
-
-### Environment Variables for Production
-
-- `DATABASE_URL` - PostgreSQL connection string
-- `SECRET_KEY_BASE` - Secret key for Phoenix
-- `PORT` - Server port (default: 4152)
-- `HOST` - Host binding (default: localhost)
+**Existing deployments** — Manually change the old seeded administrator's
+password and rotate `TOKEN_SIGNING_SECRET` across all admin instances.
+Tokens signed with the previous secret will need to be reissued. Database
+setup, migrations and bootstrap do not rotate credentials.
 
 ## Contributing
 

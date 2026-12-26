@@ -39,6 +39,7 @@ This is an Elixir umbrella project consisting of multiple applications:
 - Blog post management
 - Administrative dashboard
 - Ash-based data management
+- [AI Chat](./docs/quickstart-ai-chat.md) and an API-key gateway backed by Backplane
 
 ## Supported Languages
 
@@ -59,7 +60,7 @@ Default locale is `en`
 
 - Elixir 1.18+
 - Erlang/OTP 25+
-- PostgreSQL 13+
+- PostgreSQL 16+
 
 Linux GNU asset builds with DuskMoon Bundler 10 require its Ubuntu 26.04
 glibc baseline (2.43); see the [upstream platform requirement](https://github.com/duskmoon-dev/duskmoon-bundler/issues/9#issuecomment-6396025627).
@@ -67,26 +68,22 @@ The Dockerfile's Alpine builder uses the separate musl native artifacts.
 
 ## Installation
 
-1. Clone the repository:
+1. Clone the repository.
+
 ```bash
 git clone https://github.com/gsmlg-dev/gsmlg-app-backend.git
 cd gsmlg-app-backend
 ```
 
-2. Install dependencies and setup the database:
+2. Start PostgreSQL and [configure the development database](./docs/development.md#environment-variables). Run the umbrella setup from the repository root.
+
 ```bash
 mix setup
 ```
 
-3. Install frontend dependencies:
-```bash
-mix assets.setup
-```
-
-4. Build frontend assets:
-```bash
-mix assets.build
-```
+This installs dependencies, creates and migrates the database, seeds the app
+catalog and builds both frontends. For a new database, [create the first
+administrator](./docs/development.md#first-administrator) separately.
 
 ## Development
 
@@ -97,14 +94,8 @@ Start all applications:
 mix phx.server
 ```
 
-Or start specific releases:
-```bash
-# Admin interface (port 4153)
-mix phx.server -s gsmlg_app_admin
-
-# Public interface (port 4152)
-mix phx.server -s gsmlg_app
-```
+Open the [public site](http://localhost:4152) or [admin sign-in](http://localhost:4153/sign-in).
+For separate deployments, choose a [release](#deployment).
 
 ### Available Commands
 
@@ -164,85 +155,115 @@ Configuration files are located in the `config/` directory:
 
 ### Environment Variables
 
-Key environment variables for production:
-- `DATABASE_URL` - PostgreSQL connection string
-- `SECRET_KEY_BASE_WEB` - Secret key for public web interface
-- `SECRET_KEY_BASE_ADMIN` - Secret key for admin interface
-- `TOKEN_SIGNING_SECRET` - Token signing secret for authentication
-- `DB_USERNAME` - Database username
-- `DB_PASSWORD` - Database password
-- `DB_HOST` - Database host
-- `DB_NAME` - Database name
-- `PORT` - Server port (default: 4152)
+`config/runtime.exs` requires nonblank values for the applications included
+in each production release, including when running `eval` commands.
 
-For detailed setup instructions, see [DEVELOPMENT.md](./DEVELOPMENT.md).
+| Docker target | Mix release | Required variables | Listener defaults |
+| --- | --- | --- | --- |
+| `public` | `gsmlg_app` | `SECRET_KEY_BASE` | `PORT=4152` |
+| `admin` | `gsmlg_app_admin` | `DATABASE_URL`, `ADMIN_SECRET_KEY_BASE`, `TOKEN_SIGNING_SECRET` | `ADMIN_PORT=4153` |
+| `backend` | `gsmlg_app_backend` | All four variables above | Both listeners |
+
+Generate independent keys with `mix phx.gen.secret` and supply them through
+your deployment's secret manager. See the [development guide](./docs/development.md)
+for local configuration and [AI Chat](./docs/quickstart-ai-chat.md) for
+`BACKPLANE_SERVER_URL` and `BACKPLANE_AUTH_TOKEN`.
+
+**Upgrading an existing deployment** — Manually rotate the previous
+`TOKEN_SIGNING_SECRET` and change the password of any administrator created
+with the old seed credentials. Coordinate the key change across all admin
+instances and plan for users to sign in again. Upgrading, rerunning seeds
+and bootstrapping leave existing credentials unchanged.
 
 ## Deployment
 
 ### Docker
 
-The project includes a multi-stage Dockerfile for production deployment:
+Select a target explicitly. The last stage in `Dockerfile` builds the public
+image by default. This example uses an exported `SECRET_KEY_BASE`.
 
 ```bash
-# Build image
-docker build -t gsmlg-app-backend .
-
-# Run container
-docker run -p 4152:4152 \
-  -e DATABASE_URL="ecto://user:pass@host/db" \
-  -e SECRET_KEY_BASE="your-secret-key" \
-  gsmlg-app-backend
+docker build --target public -t gsmlg-app-public .
+docker run --rm -p 4152:4152 -e SECRET_KEY_BASE gsmlg-app-public
 ```
 
-The public application is published separately for `linux/amd64` and `linux/arm64`:
+The **Release** workflow takes a Git revision and a version such as `1.2.0`.
+It pins a commit for CI, tests, image builds and the Git tag. The workflow
+pushes versioned images for `linux/amd64` and `linux/arm64`, verifies the
+manifests, labels, pulls and startup, and tests migrations against temporary
+PostgreSQL for admin and backend. Verification precedes promotion to the
+`latest` tags and creation of the GitHub release.
 
-```bash
-docker pull ghcr.io/gsmlg-dev/gsmlg-app-public:latest
-```
+| Target | GHCR repository | Tags for version `1.2.0` |
+| --- | --- | --- |
+| Backend | `ghcr.io/gsmlg-dev/gsmlg-app-backend` | `1.2.0`, `latest` |
+| Admin | `ghcr.io/gsmlg-dev/gsmlg-app-backend` | `1.2.0-admin`, `latest-admin` |
+| Public | `ghcr.io/gsmlg-dev/gsmlg-app-public` | `1.2.0`, `latest` |
+| Public compatibility tags | `ghcr.io/gsmlg-dev/gsmlg-app-backend` | `1.2.0-public`, `latest-public` |
 
-Version tags use the same repository, for example `gsmlg-app-public:1.1.2`.
-The existing `gsmlg-app-backend:latest-public` and versioned `-public` tags are
-also published. The public image starts `/app/bin/gsmlg_app start` on port 4152.
-Publication verifies architecture manifests, image contents, source/version labels,
-consumer pulls, and public startup on both architectures before creating a release.
+To pull the public image from GHCR, run `docker pull ghcr.io/gsmlg-dev/gsmlg-app-public:latest`.
 
 ### Releases
 
-Create production releases:
+Build assets from the umbrella root, then run the release command for the
+desired target.
+
 ```bash
-# Full backend release
+export MIX_ENV=prod
+mix deps.get
+mix assets.setup
+mix assets.deploy
+
 mix release gsmlg_app_backend
-
-# Admin-only release
 mix release gsmlg_app_admin
-
-# Public app release
 mix release gsmlg_app
+```
+
+Run the following `bin/` commands from the release directory (`/app` in Docker)
+with the [required variables](#environment-variables) set.
+
+### Public App Catalog
+
+To refresh the public catalog from the admin API, set `ADMIN_API_URL` to the
+admin origin for the sync command. The public release reads a local snapshot
+and can start independently of PostgreSQL and the admin service.
+
+```bash
+ADMIN_API_URL='https://admin.example.org' \
+bin/gsmlg_app eval 'GsmlgAppWeb.Release.sync_apps_cache()'
 ```
 
 ### Release Database Commands
 
-In production releases, Mix is not available. Use these commands for database operations:
+For the admin-only release, substitute `bin/gsmlg_app_admin` for `bin/gsmlg_app_backend`.
 
 ```bash
-# Run migrations
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.migrate"
+# Initialize a new database with create privileges and seed the app catalog
+bin/gsmlg_app_backend eval 'GsmlgAppAdmin.Release.setup()'
 
-# Create database
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.create"
-
-# Run seeds
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.seed"
-
-# Full setup (create + migrate + seed)
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.setup"
-
-# Check migration status
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.migration_status"
-
-# Rollback to specific version
-bin/gsmlg_app_backend eval "GsmlgAppAdmin.Release.rollback(GsmlgAppAdmin.Repo, 20240101000000)"
+# For an existing database, run pending migrations and check status
+bin/gsmlg_app_backend eval 'GsmlgAppAdmin.Release.migrate()'
+bin/gsmlg_app_backend eval 'GsmlgAppAdmin.Release.migration_status()'
 ```
+
+`create()` and `seed()` are also available individually. To roll back to a
+specific migration, use `GsmlgAppAdmin.Release.rollback(GsmlgAppAdmin.Repo, version)`.
+
+### First Administrator
+
+After migrations, run this once with your administrator email and a mounted
+password file. Use one line of at least 8 characters and at most 72 bytes,
+without surrounding whitespace. An optional final LF or CRLF is accepted.
+
+```bash
+BOOTSTRAP_ADMIN_EMAIL='admin@example.org' \
+BOOTSTRAP_ADMIN_PASSWORD_FILE='/run/secrets/bootstrap_admin_password' \
+bin/gsmlg_app_backend eval 'GsmlgAppAdmin.Release.bootstrap_admin()'
+```
+
+Remove the password mount after the command finishes. Bootstrap refuses to
+create a user if any administrator exists or the email is already in use.
+For Mix, see [development setup](./docs/development.md#first-administrator).
 
 ## Project Structure
 
