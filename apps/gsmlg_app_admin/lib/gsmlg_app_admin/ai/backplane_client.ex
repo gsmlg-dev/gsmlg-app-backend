@@ -79,7 +79,8 @@ defmodule GsmlgAppAdmin.AI.BackplaneClient do
   defp maybe_put_json(opts, body), do: Keyword.put(opts, :json, body)
 
   defp headers(opts) do
-    base = [{"accept", "application/json"}, {"content-type", "application/json"}]
+    accept = if opts[:into], do: "text/event-stream, application/json", else: "application/json"
+    base = [{"accept", accept}, {"content-type", "application/json"}]
 
     case auth_token(opts) do
       nil -> base

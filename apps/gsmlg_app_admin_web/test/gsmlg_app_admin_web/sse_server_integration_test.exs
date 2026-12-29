@@ -204,6 +204,7 @@ defmodule GsmlgAppAdminWeb.SseServerIntegrationTest do
         "Authorization: Bearer ",
         raw_key,
         "\r\n",
+        if(stream?, do: "Accept: text/event-stream\r\n", else: "Accept: application/json\r\n"),
         "Content-Type: application/json\r\nContent-Length: ",
         Integer.to_string(byte_size(body)),
         "\r\nConnection: close\r\n\r\n",

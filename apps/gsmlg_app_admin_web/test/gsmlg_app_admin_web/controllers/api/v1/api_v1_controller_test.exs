@@ -925,6 +925,182 @@ defmodule GsmlgAppAdminWeb.Api.V1.ControllerTest do
     |> post("/api/v1/" <> endpoint, Map.merge(base, params))
   end
 
+  describe "POST /api/v1/responses" do
+    test "authenticates before forwarding and applies chat scope and model restrictions", %{
+      conn: conn
+    } do
+      {other, _} = create_api_key([:messages])
+      {limited, _} = create_api_key_with_allowed_models([:chat_completions], ["other"])
+
+      assert conn |> post("/api/v1/responses", %{}) |> json_response(401)
+
+      for key <- [other, limited], stream <- [false, true] do
+        response = send_responses(conn, key, %{"stream" => stream})
+        assert response.halted
+        assert %{"error" => %{"type" => "permission_error"}} = json_response(response, 403)
+      end
+    end
+
+    test "does not forward operations on shared upstream objects", %{conn: conn, stub: stub} do
+      {raw, key} = create_api_key([:chat_completions])
+      Req.Test.stub(stub, fn _conn -> flunk("unexpected upstream request") end)
+
+      for opts <- [
+            %{"model" => ""},
+            %{"input" => []},
+            %{"store" => true},
+            %{"background" => true},
+            %{"conversation" => "conv_hidden"},
+            %{"previous_response_id" => "resp_hidden"},
+            %{"input" => [%{"type" => "item_reference", "id" => "item_hidden"}]},
+            %{
+              "input" => [
+                %{"role" => "user", "content" => [%{"type" => "input_image", "file_id" => "f"}]}
+              ]
+            },
+            %{"tools" => [%{"type" => "file_search", "vector_store_ids" => ["vs_hidden"]}]},
+            %{"tools" => [%{"type" => "mcp"}]}
+          ] do
+        response = send_responses(conn, raw, opts)
+        assert %{"error" => %{"type" => "invalid_request_error"}} = json_response(response, 400)
+      end
+
+      assert {:ok, []} = ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "forwards the Flutter input, inline image and function history with storage disabled", %{
+      conn: conn,
+      stub: stub
+    } do
+      {raw, key} = create_api_key([:chat_completions])
+
+      params = %{
+        "input" => [
+          %{
+            "role" => "user",
+            "content" => [
+              %{"type" => "input_text", "text" => "hello"},
+              %{"type" => "input_image", "image_url" => "data:image/png;base64,YQ=="}
+            ]
+          },
+          %{
+            "type" => "function_call",
+            "call_id" => "c1",
+            "name" => "lookup",
+            "arguments" => "{}"
+          },
+          %{"type" => "function_call_output", "call_id" => "c1", "output" => "ok"}
+        ],
+        "instructions" => "Be brief.",
+        "max_output_tokens" => 2048,
+        "tools" => [
+          %{"type" => "function", "name" => "lookup", "parameters" => %{"type" => "object"}}
+        ]
+      }
+
+      body = %{
+        "id" => "resp_ok",
+        "status" => "completed",
+        "output" => [
+          %{"type" => "message", "content" => [%{"type" => "output_text", "text" => "hi"}]}
+        ],
+        "usage" => %{"input_tokens" => 2, "output_tokens" => 5, "total_tokens" => 7}
+      }
+
+      Req.Test.stub(stub, fn upstream ->
+        assert upstream.request_path == "/v1/responses"
+        {:ok, json, upstream} = Plug.Conn.read_body(upstream)
+        expected = Map.merge(params, %{"model" => "test", "store" => false, "stream" => false})
+        assert Jason.decode!(json) == expected
+        Req.Test.json(upstream, body)
+      end)
+
+      assert conn |> send_responses(raw, params) |> json_response(200) == body
+      assert {:ok, [%{status: :success, total_tokens: 7}]} = ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "relays native SSE frames and records nested completion usage", %{conn: conn, stub: stub} do
+      {raw, key} = create_api_key([:chat_completions])
+
+      frames = """
+      event: response.output_text.delta
+      data: {"type":"response.output_text.delta","delta":"hello"}
+
+      event: response.completed
+      data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":5}}}
+
+      """
+
+      Req.Test.stub(stub, fn upstream ->
+        assert upstream.request_path == "/v1/responses"
+        assert get_req_header(upstream, "accept") == ["text/event-stream, application/json"]
+        {:ok, json, upstream} = Plug.Conn.read_body(upstream)
+        assert %{"input" => "hi", "stream" => true, "store" => false} = Jason.decode!(json)
+        Req.Test.text(upstream, frames)
+      end)
+
+      response = send_responses(conn, raw, %{"stream" => true})
+      assert response.status == 200
+      assert response.resp_body == frames
+
+      assert {:ok, [%{status: :success, prompt_tokens: 3, completion_tokens: 5, total_tokens: 8}]} =
+               ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "upstream rejection before first frame preserves status and JSON", %{
+      conn: conn,
+      stub: stub
+    } do
+      {raw, key} = create_api_key([:chat_completions])
+
+      Req.Test.stub(stub, fn upstream ->
+        upstream |> put_status(429) |> Req.Test.json(%{"error" => %{"message" => "retry later"}})
+      end)
+
+      response = send_responses(conn, raw, %{"stream" => true})
+      assert json_response(response, 429)["error"]["message"] == "retry later"
+      assert {:ok, [%{status: :rate_limited}]} = ApiUsageLog.for_api_key(key.id)
+    end
+
+    test "truncation or failure produces a typed error event, never a completion", %{
+      conn: conn,
+      stub: stub
+    } do
+      for suffix <- [
+            "",
+            "data: [DONE]\n\n",
+            ~s(data: {"type":"response.incomplete"}\n\n),
+            ~s(data: {"type":"response.failed","response":{"error":{"message":"failed"}}}\n\n)
+          ] do
+        {raw, key} = create_api_key([:chat_completions])
+
+        Req.Test.stub(stub, fn upstream ->
+          Req.Test.text(
+            upstream,
+            ~s(data: {"type":"response.output_text.delta","delta":"hi"}\n\n) <> suffix
+          )
+        end)
+
+        response = send_responses(conn, raw, %{"stream" => true})
+        assert response.status == 200
+        assert response.resp_body =~ "event: error"
+        assert response.resp_body =~ ~s("type":"error")
+        refute response.resp_body =~ "response.completed"
+        assert {:ok, [%{status: :error}]} = ApiUsageLog.for_api_key(key.id)
+      end
+    end
+  end
+
+  defp send_responses(conn, key, params) do
+    accept = if params["stream"], do: "text/event-stream", else: "application/json"
+
+    conn
+    |> put_req_header("authorization", "Bearer #{key}")
+    |> put_req_header("content-type", "application/json")
+    |> put_req_header("accept", accept)
+    |> post("/api/v1/responses", Map.merge(%{"model" => "test", "input" => "hi"}, params))
+  end
+
   describe "native Backplane payloads" do
     test "preserves images, tool blocks and the provider stop reason", %{conn: conn, stub: stub} do
       {raw, _key} = create_api_key([:messages])

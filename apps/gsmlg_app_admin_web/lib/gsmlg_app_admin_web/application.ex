@@ -5,10 +5,16 @@ defmodule GsmlgAppAdminWeb.Application do
 
   use Application
 
+  alias GsmlgAppAdminWeb.Mobile.IpLocation
+
   @impl true
   def start(_type, _args) do
     # Create rate limiter ETS table at startup (owned by application process)
     :ets.new(:api_gateway_rate_limits, [:named_table, :public, :duplicate_bag])
+    :ets.new(:mobile_auth_limits, [:named_table, :public, :set, write_concurrency: true])
+
+    lookup = Application.get_env(:gsmlg_app_admin_web, :mobile_lookup, [])
+    IpLocation.init(lookup[:mmdb_path])
 
     children = [
       GsmlgAppAdminWeb.Telemetry,

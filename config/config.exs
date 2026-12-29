@@ -1,5 +1,7 @@
 import Config
 
+config :phoenix, :filter_parameters, ["password", "token", "secret", "api_key", "query", "image"]
+
 # Configures the mailer
 #
 # By default it uses the "Local" adapter which stores the emails

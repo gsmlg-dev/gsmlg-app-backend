@@ -24,6 +24,7 @@ defmodule GsmlgAppAdmin.Release do
   """
 
   alias GsmlgAppAdmin.Accounts.User
+  alias GsmlgAppAdmin.Mobile
   alias GsmlgAppAdmin.Repo
 
   require Ash.Query
@@ -116,7 +117,7 @@ defmodule GsmlgAppAdmin.Release do
       raise "Invalid BOOTSTRAP_ADMIN_EMAIL"
     end
 
-    password = read_admin_password!()
+    password = read_password!("BOOTSTRAP_ADMIN_PASSWORD_FILE")
     {:ok, _} = Application.ensure_all_started(@app)
     hashed_password = Bcrypt.hash_pwd_salt(password)
 
@@ -128,8 +129,23 @@ defmodule GsmlgAppAdmin.Release do
     end
   end
 
-  defp read_admin_password! do
-    path = System.fetch_env!("BOOTSTRAP_ADMIN_PASSWORD_FILE")
+  @doc "Enroll one App account without enabling anonymous registration or starting a session."
+  @spec enroll_mobile() :: :ok
+  def enroll_mobile do
+    email = System.fetch_env!("MOBILE_ENROLL_EMAIL")
+    password = read_password!("MOBILE_ENROLL_PASSWORD_FILE")
+    {:ok, _} = Application.ensure_all_started(@app)
+
+    case Mobile.enroll(email, password) do
+      {:ok, :enrolled} -> IO.puts("Mobile account enrolled.")
+      {:error, :email_taken} -> raise "Mobile account already exists"
+      {:error, :invalid_input} -> raise "Invalid mobile account details"
+      {:error, _} -> raise "Unable to enroll mobile account"
+    end
+  end
+
+  defp read_password!(variable) do
+    path = System.fetch_env!(variable)
 
     case File.read(path) do
       {:ok, contents} ->
@@ -145,7 +161,7 @@ defmodule GsmlgAppAdmin.Release do
         password
 
       {:error, _reason} ->
-        raise "Cannot read BOOTSTRAP_ADMIN_PASSWORD_FILE"
+        raise "Cannot read #{variable}"
     end
   end
 

@@ -5,6 +5,7 @@ defmodule GsmlgAppAdmin.ReleaseTest do
 
   alias GsmlgAppAdmin.Accounts
   alias GsmlgAppAdmin.Apps
+  alias GsmlgAppAdmin.Mobile
   alias GsmlgAppAdmin.Release
   alias GsmlgAppAdmin.TestFixtures
 
@@ -29,6 +30,18 @@ defmodule GsmlgAppAdmin.ReleaseTest do
     assert Accounts.list_users() == []
     assert {:ok, apps} = Apps.list_active_with_store_links()
     assert Enum.any?(apps, &(&1.label == "geoip_lookup" and &1.store_links != []))
+  end
+
+  test "private App enrollment issues no device tokens and cannot replace a password", context do
+    set_env("MOBILE_ENROLL_EMAIL", @email)
+    set_env("MOBILE_ENROLL_PASSWORD_FILE", context.path)
+    assert capture_io(&Release.enroll_mobile/0) == "Mobile account enrolled.\n"
+    assert Repo.aggregate(Mobile.Device, :count) == 0
+    assert Enum.all?(Accounts.list_users(), &(&1.role == :user and not &1.is_admin))
+
+    File.write!(context.path, "different-password")
+    assert_raise RuntimeError, "Mobile account already exists", &Release.enroll_mobile/0
+    assert {:ok, _} = Mobile.login(@email, context.password, "Phone")
   end
 
   test "explicit bootstrap creates one administrator without printing credentials", context do

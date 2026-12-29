@@ -85,12 +85,26 @@ defmodule GsmlgAppAdmin.AI.BackplaneStream do
     case Jason.decode(data) do
       {:ok, %{"error" => error} = body} when not is_nil(error) -> {:error, body}
       {:ok, %{"type" => "error"} = body} -> {:error, body}
+      {:ok, %{"type" => event} = body} when format == :responses -> response_event(event, body)
       {:ok, %{"type" => "message_stop"} = body} when format == :anthropic -> {:ok, body, :done}
       {:ok, %{} = body} -> {:ok, body, :open}
       _ -> :error
     end
   end
 
+  defp response_event("response.completed", body), do: {:ok, body, :done}
+
+  defp response_event(event, body)
+       when event in ["response.failed", "response.incomplete", "response.cancelled"] do
+    case body["response"] do
+      %{"error" => %{} = error} -> {:error, %{"error" => error}}
+      _ -> :error
+    end
+  end
+
+  defp response_event(_event, body), do: {:ok, body, :open}
+
+  defp usage(%{"response" => %{"usage" => %{} = usage}}), do: usage
   defp usage(%{"message" => %{"usage" => %{} = usage}}), do: usage
   defp usage(%{"usage" => %{} = usage}), do: usage
   defp usage(_), do: %{}

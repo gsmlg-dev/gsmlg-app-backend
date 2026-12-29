@@ -9,6 +9,7 @@ defmodule GsmlgAppAdminWeb.Plugs.ApiKeyAuth do
 
   alias GsmlgAppAdmin.AI.ApiKey
   alias GsmlgAppAdminWeb.Api.V1.RequestHelpers
+  alias GsmlgAppAdminWeb.Plugs.MobileAuth
 
   @behaviour Plug
 
@@ -17,6 +18,13 @@ defmodule GsmlgAppAdminWeb.Plugs.ApiKeyAuth do
 
   @impl true
   def call(conn, _opts) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer gsa_" <> _] -> MobileAuth.call(conn, [])
+      _ -> authenticate_key(conn)
+    end
+  end
+
+  defp authenticate_key(conn) do
     with {:ok, raw_key} <- extract_key(conn),
          {:ok, api_key} <- lookup_key(raw_key),
          :ok <- verify_key(raw_key, api_key),

@@ -26,3 +26,7 @@ Feature planning documents live in [`../specs/`](../specs/) with numbered direct
 - `001-ai-provider-settings` - AI provider settings UI
 - `002-ets-session` - ETS-based session storage
 - `003-apps-management` - Apps CRUD management
+
+## GSMLG mobile API
+
+See [mobile API v1](mobile/README.md) for provisioning, device sessions, scoped AI requests and the acceptance checklist.
