@@ -6,9 +6,7 @@ import hashlib
 import http.server
 import io
 import json
-import os
 import subprocess
-import sys
 import threading
 import unittest
 from unittest import mock
@@ -165,6 +163,16 @@ class ImageVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(verifier.VerificationError, "SECRET_KEY_BASE"):
             self.verify(target="admin")
 
+    def test_no_target_can_supply_runtime_credentials_or_print_their_values(self):
+        for target, (suffix, _) in verifier.TARGETS.items():
+            for key in verifier.SECRET_NAMES:
+                with self.subTest(target=target, key=key):
+                    config = self.docker.images[self.child(suffix)]["Config"]
+                    config["Env"] = ["PATH=/usr/bin", f"{key}=do-not-print-me"]
+                    with self.assertRaisesRegex(verifier.VerificationError, key) as error:
+                        self.verify(target=target)
+                    self.assertNotIn("do-not-print-me", str(error.exception))
+
     def test_public_alias_mismatch_is_rejected(self):
         self.docker.manifests[ALIAS + ":latest"]["manifests"].pop()
         with self.assertRaisesRegex(verifier.VerificationError, "alias"):
@@ -304,6 +312,75 @@ class ImageVerificationTests(unittest.TestCase):
         started = json.loads(output.getvalue())["started_images"]
         self.assertCountEqual([(item["platform"], item["image"]) for item in started], docker.pulls)
         self.assertFalse(docker.promotions)
+
+
+class LocalPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.docker = PublishedImages()
+        self.args = [
+            "--local-platform", "linux/amd64", "--repository", "local/backend",
+            "--version", VERSION, "--source-sha", SHA,
+        ]
+        self.ids = {}
+        for name, (suffix, _) in verifier.TARGETS.items():
+            image = self.docker.images[REPOSITORY + "@" + digest(suffix + "amd64")]
+            self.docker.images[f"local/backend:{VERSION}{suffix}"] = image
+            self.ids[name] = image["Id"]
+
+    def run_local(self, *flags):
+        output = io.StringIO()
+        with (
+            mock.patch.object(verifier, "Docker", return_value=self.docker),
+            mock.patch.object(verifier, "smoke_admin") as admin,
+            mock.patch.object(verifier, "smoke_public") as public,
+            mock.patch.object(verifier, "verify_images", side_effect=AssertionError("registry access")),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(verifier.main(self.args + list(flags)), 0)
+        self.assertFalse(self.docker.pulls)
+        self.assertFalse(self.docker.promotions)
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["promoted_latest"])
+        self.assertEqual(result["verified_indexes"], {})
+        return admin, public
+
+    def test_preflight_starts_all_variants_by_local_image_id(self):
+        admin, public = self.run_local()
+        self.assertCountEqual(
+            [call.args[1:] for call in admin.call_args_list],
+            [(self.ids[t], "linux/amd64", t) for t in ("backend", "admin")],
+        )
+        public.assert_called_once_with(self.docker, self.ids["public"], "linux/amd64", readiness_timeout=120)
+
+    def test_local_selection_only_starts_requested_target(self):
+        admin, public = self.run_local("--target", "admin")
+        public.assert_not_called()
+        admin.assert_called_once_with(
+            self.docker, self.ids["admin"], "linux/amd64", "admin", readiness_timeout=120
+        )
+
+    def test_local_config_and_identity_are_mandatory(self):
+        tag = f"local/backend:{VERSION}"
+        image = self.docker.images[tag]
+        for change, error in (
+            ({"Architecture": "arm64"}, "platform"),
+            ({"Id": tag}, "image ID"),
+            ({"Config": dict(image["Config"], Env=["DATABASE_URL="])}, "DATABASE_URL"),
+            ({"Config": dict(image["Config"], Cmd=["sh"])}, "Cmd"),
+            ({"Config": dict(image["Config"], Labels={})}, "RELEASE_VERSION"),
+        ):
+            with self.subTest(error=error):
+                self.docker.images[tag] = dict(image, **change)
+                with self.assertRaisesRegex(verifier.VerificationError, error):
+                    self.run_local()
+
+    def test_local_mode_refuses_all_registry_flags(self):
+        for flags in (["--version-only"], ["--public-repository", ALIAS],
+                      ["--version-only", "--promote-latest"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as error:
+                self.run_local(*flags)
+            self.assertEqual(error.exception.code, 2)
 
 
 class LatestPromotionTests(unittest.TestCase):
@@ -480,7 +557,7 @@ class SmokeTests(unittest.TestCase):
         args = self.docker.start_arguments
         environment = dict(item.split("=", 1) for item in args if "=" in item)
         self.assertGreaterEqual(len(environment["SECRET_KEY_BASE"]), 64)
-        self.assertEqual(set(environment), {"SECRET_KEY_BASE", "PORT", "PHX_SERVER"})
+        self.assertEqual(set(environment), {"SECRET_KEY_BASE"})
         self.assertEqual(args[args.index("--platform") + 1], "linux/arm64")
         self.assertIn("127.0.0.1::4152", args)
 
@@ -502,28 +579,9 @@ class SmokeTests(unittest.TestCase):
         self.snapshot = b'<div id="panel-all">5</div>'
         self.assertFalse(verifier.probe(address, "snapshot", 1))
 
-    def test_public_command_removes_credentials_inherited_from_the_image(self):
+    def test_public_uses_the_default_image_command(self):
         self.smoke()
-        reference = REPOSITORY + "@" + digest("public")
-        args = self.docker.start_arguments
-        command = args[args.index(reference) + 1:]
-        self.assertEqual(command, [
-            "env", "-u", "ADMIN_SECRET_KEY_BASE", "-u", "TOKEN_SIGNING_SECRET",
-            "-u", "DATABASE_URL", "/app/bin/gsmlg_app", "start",
-        ])
-        inherited = dict(PATH=os.environ.get("PATH", os.defpath),
-                         ADMIN_SECRET_KEY_BASE="image-admin-secret",
-                         TOKEN_SIGNING_SECRET="image-token-secret",
-                         DATABASE_URL="ecto://image/database", SECRET_KEY_BASE="public-secret")
-        probe = subprocess.run(
-            [*command[:-2], sys.executable, "-c",
-             "import json, os; print(json.dumps(dict(os.environ)))"],
-            env=inherited, capture_output=True, text=True, check=True,
-        )
-        environment = json.loads(probe.stdout)
-        for key in ("ADMIN_SECRET_KEY_BASE", "TOKEN_SIGNING_SECRET", "DATABASE_URL"):
-            self.assertNotIn(key, environment)
-        self.assertEqual(environment["SECRET_KEY_BASE"], "public-secret")
+        self.assertEqual(self.docker.start_arguments[-1], REPOSITORY + "@" + digest("public"))
 
     def test_http_failure_is_bounded_and_removes_consumer(self):
         self.status = 503

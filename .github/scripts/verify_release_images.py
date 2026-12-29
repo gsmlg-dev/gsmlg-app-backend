@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Verify published indexes, consumer pulls, and startup of all release variants.
+"""Check locally loaded releases or verify published multi-platform images.
 
 Requires an authenticated Docker CLI, Buildx, and QEMU for foreign-platform
 startup. Each admin or backend probe uses a fresh postgres:16 container.
-Run this in a fresh consumer job after publication.
+Use --local-platform for a native preflight with no release registry operations.
 """
 
 import argparse
@@ -29,7 +29,7 @@ TARGETS = {
 }
 SECRET_NAMES = (
     "SECRET_KEY_BASE", "ADMIN_SECRET_KEY_BASE", "TOKEN_SIGNING_SECRET",
-    "POSTGRES_PASSWORD", "DATABASE_URL",
+    "POSTGRES_PASSWORD", "DATABASE_URL", "BACKPLANE_AUTH_TOKEN", "BACKPLANE_API_KEY",
 )
 
 
@@ -137,6 +137,43 @@ def platform_children(index, reference):
     return children
 
 
+def check_config(image, reference, platform, version, source_sha, release):
+    if f"{image.get('Os')}/{image.get('Architecture')}" != platform:
+        raise VerificationError(f"{reference}: expected platform {platform}")
+    config = image.get("Config") or {}
+    for entry in config.get("Env") or []:
+        key = entry.partition("=")[0]
+        if key in SECRET_NAMES:
+            raise VerificationError(f"{reference}: image contains runtime credential {key}")
+    labels = config.get("Labels") or {}
+    if labels.get("RELEASE_VERSION") != version:
+        raise VerificationError(f"{reference}: RELEASE_VERSION differs from {version}")
+    if labels.get("org.opencontainers.image.revision") != source_sha:
+        raise VerificationError(f"{reference}: source revision differs from {source_sha}")
+    expected_command = [f"/app/bin/{release}", "start"]
+    if config.get("Cmd") != expected_command:
+        raise VerificationError(f"{reference}: Cmd differs from {expected_command}")
+
+
+def verify_local(docker, repository, platform, version, source_sha, target):
+    """Validate loaded images and run their immutable IDs without pulling or pushing."""
+    verified = {}
+    for name, (suffix, release) in TARGETS.items():
+        if target not in ("all", name):
+            continue
+        reference = f"{repository}:{version}{suffix}"
+        images = read_json(docker, ["image", "inspect", reference])
+        if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
+            raise VerificationError(f"{reference}: expected one loaded image")
+        image = images[0]
+        check_config(image, reference, platform, version, source_sha, release)
+        image_id = image.get("Id")
+        if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            raise VerificationError(f"{reference}: missing or invalid local image ID")
+        verified[name] = {platform: image_id}
+    return verified
+
+
 def verify_children(docker, repository, index, version, source_sha, release):
     verified = {}
     for platform, child_digest in platform_children(index, repository).items():
@@ -163,21 +200,7 @@ def verify_children(docker, repository, index, version, source_sha, release):
         manifest_matches = image_id == child_digest and descriptor.get("digest") == child_digest
         if image_id != config_digest and not manifest_matches:
             raise VerificationError(f"{reference}: pulled config or manifest digest differs")
-        if f"{image.get('Os')}/{image.get('Architecture')}" != platform:
-            raise VerificationError(f"{reference}: pulled platform differs from index")
-        config = image.get("Config") or {}
-        if release == "gsmlg_app_admin" and any(
-            item.startswith("SECRET_KEY_BASE=") for item in config.get("Env") or []
-        ):
-            raise VerificationError(f"{reference}: admin image contains public SECRET_KEY_BASE")
-        labels = config.get("Labels") or {}
-        if labels.get("RELEASE_VERSION") != version:
-            raise VerificationError(f"{reference}: RELEASE_VERSION differs from {version}")
-        if labels.get("org.opencontainers.image.revision") != source_sha:
-            raise VerificationError(f"{reference}: source revision differs from {source_sha}")
-        expected_command = [f"/app/bin/{release}", "start"]
-        if config.get("Cmd") != expected_command:
-            raise VerificationError(f"{reference}: Cmd differs from {expected_command}")
+        check_config(image, reference, platform, version, source_sha, release)
         verified[platform] = reference
     return verified
 
@@ -318,8 +341,6 @@ def smoke_public(docker, reference, platform, *, readiness_timeout=120, poll_int
     name = "gsmlg-release-smoke-" + uuid.uuid4().hex[:16]
     environment = {
         "SECRET_KEY_BASE": secrets.token_urlsafe(64),
-        "PORT": "4152",
-        "PHX_SERVER": "true",
     }
     arguments = [
         "run", "--detach", "--name", name, "--platform", platform,
@@ -327,12 +348,7 @@ def smoke_public(docker, reference, platform, *, readiness_timeout=120, poll_int
     ]
     for key, value in environment.items():
         arguments.extend(["--env", f"{key}={value}"])
-    # Remove image ENV defaults too, so excluded applications cannot borrow
-    # placeholder credentials and hide a public-release dependency regression.
-    arguments.extend([
-        reference, "env", "-u", "ADMIN_SECRET_KEY_BASE", "-u", "TOKEN_SIGNING_SECRET",
-        "-u", "DATABASE_URL", "/app/bin/gsmlg_app", "start",
-    ])
+    arguments.append(reference)
     with managed_container(docker, name, environment):
         docker.run(arguments)
         address = published_address(docker, name, 4152)
@@ -428,6 +444,8 @@ def main(argv=None):
     parser.add_argument("--version", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--public-repository", type=repository_argument)
+    parser.add_argument("--local-platform", choices=PLATFORMS,
+                        help="Check native images loaded by Buildx without publishing")
     parser.add_argument("--target", choices=("all", *TARGETS), default="all")
     parser.add_argument("--version-only", action="store_true",
                         help="Check versioned images before promoting the latest tags")
@@ -435,6 +453,8 @@ def main(argv=None):
                         help="With --version-only, publish the verified indexes after all startup checks")
     parser.add_argument("--readiness-timeout", type=float, default=120)
     args = parser.parse_args(argv)
+    if args.local_platform and (args.promote_latest or args.version_only or args.public_repository):
+        parser.error("--local-platform cannot be combined with registry verification or promotion flags")
     if args.promote_latest and not args.version_only:
         parser.error("--promote-latest requires --version-only")
     if args.version_only and args.version in {f"latest{suffix}" for suffix, _ in TARGETS.values()}:
@@ -446,10 +466,15 @@ def main(argv=None):
     if not 0 < args.readiness_timeout <= 600:
         parser.error("readiness-timeout must be between 0 and 600 seconds")
     docker = Docker()
-    images, indexes = verify_images(
-        docker, args.repository, args.version, args.source_sha,
-        target=args.target, public_repository=args.public_repository, version_only=args.version_only,
-    )
+    if args.local_platform:
+        indexes = {}
+        images = verify_local(docker, args.repository, args.local_platform, args.version,
+                              args.source_sha, args.target)
+    else:
+        images, indexes = verify_images(
+            docker, args.repository, args.version, args.source_sha,
+            target=args.target, public_repository=args.public_repository, version_only=args.version_only,
+        )
     started = []
     for name, children in images.items():
         for platform, reference in children.items():
