@@ -9,15 +9,21 @@ defmodule GsmlgAppAdminWeb.Api.V1.ModelsController do
 
   alias GsmlgAppAdmin.AI.BackplaneError
   alias GsmlgAppAdmin.AI.Gateway
+  alias GsmlgAppAdmin.Mobile
   alias GsmlgAppAdminWeb.Api.V1.RequestHelpers
   alias GsmlgAppAdminWeb.Plugs.ApiKeyAuth
 
-  def index(conn, _params) do
+  def index(conn, params) do
     api_key = conn.assigns.api_key
 
     if ApiKeyAuth.has_scope?(api_key, :models_list) do
       case Gateway.list_models(api_key) do
         {:ok, models} ->
+          models =
+            if conn.assigns[:mobile] && params["api"] == "chat_completions",
+              do: Mobile.chat_models(models),
+              else: models
+
           json(conn, %{object: "list", data: models})
 
         {:error, %BackplaneError{} = error} ->

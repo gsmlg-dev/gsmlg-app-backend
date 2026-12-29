@@ -56,6 +56,8 @@ defmodule GsmlgAppAdminWeb.MixProject do
       {:gsmlg_app_admin, in_umbrella: true},
       {:gsmlg_app_component, in_umbrella: true},
       {:jason, "~> 1.2"},
+      {:gsmlg_whois, "~> 0.2"},
+      {:mmdb2_decoder, "~> 3.0"},
       {:gaoxy_http, "~> 0.12"},
       {:websock_adapter, "~> 0.12", hex: :gaoxy_websock_adapter, override: true},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

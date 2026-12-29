@@ -8,6 +8,8 @@ defmodule GsmlgApp.Umbrella.MixProject do
       start_permanent: Mix.env() == :prod,
       listeners: [Phoenix.CodeReloader],
       deps: deps(),
+      # Include the lookup decoder even when the restored umbrella metadata predates it.
+      dialyzer: [plt_add_apps: [:mmdb2_decoder]],
       aliases: aliases(),
       releases: [
         gsmlg_app_backend: [

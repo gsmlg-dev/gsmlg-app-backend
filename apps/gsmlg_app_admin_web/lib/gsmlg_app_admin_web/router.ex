@@ -23,8 +23,22 @@ defmodule GsmlgAppAdminWeb.Router do
     plug(GsmlgAppAdminWeb.Plugs.RequireAuth)
   end
 
-  pipeline :api_gateway do
+  pipeline :mobile_json do
     plug(:accepts, ["json"])
+    plug(GsmlgAppAdminWeb.Plugs.CORS)
+    plug(:no_store)
+  end
+
+  pipeline :mobile_session do
+    plug(GsmlgAppAdminWeb.Plugs.MobileAuth)
+  end
+
+  pipeline :mobile_limit do
+    plug(GsmlgAppAdminWeb.Plugs.RateLimit)
+  end
+
+  pipeline :api_gateway do
+    plug(GsmlgAppAdminWeb.Plugs.GatewayAccepts)
     plug(GsmlgAppAdminWeb.Plugs.CORS)
     plug(GsmlgAppAdminWeb.Plugs.ApiKeyAuth)
     plug(GsmlgAppAdminWeb.Plugs.RateLimit)
@@ -37,11 +51,44 @@ defmodule GsmlgAppAdminWeb.Router do
     get "/apps", AppsController, :index
   end
 
-  # AI Gateway API routes (API key authenticated)
+  defp no_store(conn, _opts), do: put_resp_header(conn, "cache-control", "no-store")
+
+  scope "/api/v1", GsmlgAppAdminWeb.Api.V1 do
+    pipe_through(:mobile_json)
+
+    get "/config", MobileController, :config
+    post "/auth/register", MobileController, :register
+    post "/auth/login", MobileController, :login
+    post "/auth/refresh", MobileController, :refresh
+    options "/*path", MobileController, :preflight
+  end
+
+  scope "/api/v1", GsmlgAppAdminWeb.Api.V1 do
+    pipe_through([:mobile_json, :mobile_session])
+
+    get "/capabilities", MobileController, :capabilities
+    get "/me", MobileController, :me
+    get "/usage", MobileController, :usage
+    post "/auth/logout", MobileController, :logout
+    get "/devices", MobileController, :devices
+    post "/devices", MobileController, :register_device
+    delete "/devices/:id", MobileController, :revoke_device
+  end
+
+  scope "/api/v1", GsmlgAppAdminWeb.Api.V1 do
+    pipe_through([:mobile_json, :mobile_session, :mobile_limit])
+
+    get "/lookup/whois", MobileController, :whois
+    post "/lookup/dns", MobileController, :dns
+    post "/lookup/ip", MobileController, :ip_location
+  end
+
+  # AI Gateway API routes (API key or an App access token)
   scope "/api/v1", GsmlgAppAdminWeb.Api.V1 do
     pipe_through(:api_gateway)
 
     # OpenAI-compatible endpoints
+    post "/responses", ResponsesController, :create
     post "/chat/completions", ChatCompletionsController, :create
     post "/embeddings", EmbeddingsController, :create
     get "/models", ModelsController, :index

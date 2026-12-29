@@ -97,15 +97,23 @@ defmodule GsmlgAppAdminWeb.Api.V1.StreamResponse do
     {status, body} = error_response(format, reason)
 
     if conn.state == :chunked do
-      prefix = if format == :anthropic, do: "event: error\n", else: ""
-
-      case chunk(conn, prefix <> "data: " <> Jason.encode!(body) <> "\n\n") do
+      case chunk(conn, error_event(conn, format, body)) do
         {:ok, conn} -> conn
         {:error, _} -> conn
       end
     else
       conn |> put_status(status) |> json(body)
     end
+  end
+
+  defp error_event(%{path_info: ~w(api v1 responses)}, _format, body) do
+    # Flutter dispatches Responses events by the JSON type, even on early EOF.
+    "event: error\ndata: " <> Jason.encode!(Map.put(body, "type", "error")) <> "\n\n"
+  end
+
+  defp error_event(_conn, format, body) do
+    prefix = if format == :anthropic, do: "event: error\n", else: ""
+    prefix <> "data: " <> Jason.encode!(body) <> "\n\n"
   end
 
   defp error_response(format, %BackplaneError{body: %{} = body} = error)

@@ -8,6 +8,7 @@ defmodule GsmlgAppAdmin.AI.Client do
   """
 
   alias GsmlgAppAdmin.AI.BackplaneClient
+  alias GsmlgAppAdmin.AI.BackplaneError
   alias GsmlgAppAdmin.AI.BackplaneStream
 
   @doc """
@@ -25,6 +26,14 @@ defmodule GsmlgAppAdmin.AI.Client do
     api_format = Keyword.get(opts, :api_format, :openai)
 
     case BackplaneClient.post(request_path(api_format), request_body(api_format, request), opts) do
+      {:ok, %{"status" => status} = body}
+      when api_format == :responses and status != "completed" ->
+        {:error,
+         %BackplaneError{message: "Backplane response did not complete.", body: body["error"]}}
+
+      {:ok, body} when api_format == :responses and not is_map(body) ->
+        {:error, %BackplaneError{message: "Invalid Backplane response."}}
+
       {:ok, body} ->
         {:ok, Map.put(normalize_response(api_format, body, request.model), :raw_body, body)}
 
@@ -84,8 +93,18 @@ defmodule GsmlgAppAdmin.AI.Client do
 
   # -- Private: Request Building --
 
+  defp request_path(:responses), do: "/v1/responses"
   defp request_path(:anthropic), do: "/v1/messages"
   defp request_path(_), do: "/v1/chat/completions"
+
+  defp request_body(:responses, request) do
+    request.params
+    |> Map.put("model", request.model)
+    |> Map.put("input", request.input)
+    |> Map.put("store", false)
+    |> Map.put("stream", request.stream)
+    |> maybe_put("instructions", request[:system])
+  end
 
   defp request_body(:anthropic, request) do
     params = request[:params] || %{}

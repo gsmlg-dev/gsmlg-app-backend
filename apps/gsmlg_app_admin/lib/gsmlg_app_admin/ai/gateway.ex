@@ -446,12 +446,13 @@ defmodule GsmlgAppAdmin.AI.Gateway do
   defp client_call_opts(request, opts, scope) do
     request
     |> build_call_opts(opts)
-    |> Keyword.put(:api_format, api_format_for_scope(scope))
+    |> Keyword.put(:api_format, api_format(scope, request))
     |> Keyword.merge(Keyword.get(opts, :client_opts, []))
   end
 
-  defp api_format_for_scope(:messages), do: :anthropic
-  defp api_format_for_scope(_scope), do: :openai
+  defp api_format(:messages, _request), do: :anthropic
+  defp api_format(:chat_completions, %{input: _input}), do: :responses
+  defp api_format(_scope, _request), do: :openai
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)

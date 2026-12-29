@@ -22,6 +22,9 @@ jobs:
       - name: Test release image verification
         run: python3 -m unittest discover -s .github/scripts -p 'test_verify_release_images.py'
 
+      - name: Test mobile deployment checks
+        run: python3 -m unittest discover -s deploy/mobile
+
   compile:
     name: Compile
     runs-on: ubuntu-latest
